@@ -180,8 +180,34 @@ bool TamagotchiP1Activity::loadRom() {
     return false;
   }
   if (n == 12288) {
-    // 6144 x 12-bit words as little-endian uint16 (the common dump form)
-    memcpy(program, tmp, n);
+    // 6144 x 12-bit words inside 16-bit containers. Dumps circulate in both
+    // byte orders (the planetemu "tama" dump is big-endian: every word's
+    // high nibble is 0). Detect the order over a sample instead of guessing.
+    const auto clean = [](const uint8_t* b, bool bigEndian) {
+      for (int i = 0; i < 256; i++) {
+        const uint32_t w = bigEndian ? ((static_cast<uint32_t>(b[2 * i]) << 8) | b[2 * i + 1])
+                                     : (static_cast<uint32_t>(b[2 * i]) | (b[2 * i + 1] << 8));
+        if (w & 0xF000u) return false;
+      }
+      return true;
+    };
+    const bool littleEndian = clean(tmp, false);
+    const bool bigEndian = clean(tmp, true);
+    if (!littleEndian && !bigEndian) {
+      free(tmp);
+      free(program);
+      program = nullptr;
+      errorMessage = "12288 B file is not a 12-bit ROM dump";
+      return false;
+    }
+    if (littleEndian) {
+      memcpy(program, tmp, n);
+    } else {
+      for (int i = 0; i < 6144; i++) {
+        program[i] = static_cast<uint16_t>(
+            ((static_cast<uint32_t>(tmp[2 * i]) << 8) | tmp[2 * i + 1]) & 0x0FFFu);
+      }
+    }
   } else if (n == 9216) {
     // 12-bit packed stream (LSB-first): unpack every word from a 3-byte window
     for (int i = 0; i < 6144; i++) {
