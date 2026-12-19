@@ -331,15 +331,13 @@ void TamagotchiP1Activity::onEnter() {
   pressedButton = -1;
   if (loadRom()) {
     tamalib_register_hal(&gTamaHal);
-    if (tamalib_init(program, nullptr, 1000000)) {
-      tamalib_set_framerate(2);
-      emulationReady = true;
-      status = ST_RUNNING;
-      loadSave();  // no save -> the ROM boots fresh (egg / clock setup)
-    } else {
-      errorMessage = "Emulator init failed";
-      status = ST_LOAD_ERROR;
-    }
+    // Do NOT branch on the return value: cpu_init()/hw_init() always return
+    // 0 (even on success), so tamalib_init() yields 0 for a good init.
+    tamalib_init(program, nullptr, 1000000);
+    tamalib_set_framerate(2);
+    emulationReady = true;
+    status = ST_RUNNING;
+    loadSave();  // no save -> the ROM boots fresh (egg stage)
   }
   startedMs = millis();
   lastSaveMs = millis();
