@@ -113,14 +113,16 @@ std::string extractDwid(const String& body) {
 }
 
 // Serial-trace one response: status + body prefix. Auth URLs stay unlogged.
+// Zero-heap: %.*s reads the prefix straight from `out` - copying a multi-KB
+// response String here crashed the device under TLS+response heap pressure
+// (crash_report 2026-12-19: panic right after "wall retry -> 200").
 void logResponse(const std::string& url, int status, const String& out) {
   if (url.find("login") != std::string::npos || url.find("password") != std::string::npos) {
     LOG_INF("ZLIB", "  (auth response, %u B)", static_cast<unsigned>(out.length()));
     return;
   }
-  String prefix = out;
-  if (prefix.length() > 140) prefix = prefix.substring(0, 140);
-  LOG_INF("ZLIB", "  status=%d %u B body: %s", status, static_cast<unsigned>(out.length()), prefix.c_str());
+  LOG_INF("ZLIB", "  status=%d %u B body: %.*s", status, static_cast<unsigned>(out.length()), 140,
+          out.c_str());
 }
 
 }  // namespace
@@ -510,16 +512,24 @@ int ZLibraryActivity::parseBooksResponse(int status, const String& out) {
     return SEARCH_FAIL;
   }
   {
-    // Trace the response shape: top-level keys + types (values stay out of
-    // the log except the success flag).
-    String keys;
+    // Trace the response shape: top-level keys + types (A=array, O=object,
+    // S=scalar). Stack buffer only - no heap churn during parsing.
+    char keys[192];
+    keys[0] = '\0';
+    size_t kl = 0;
     for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
-      keys += kv.key().c_str();
-      keys += ':';
-      keys += kv.value().is<JsonArray>() ? "array" : (kv.value().is<JsonObject>() ? "object" : "scalar");
-      keys += ' ';
+      if (kl + 28 >= sizeof(keys)) break;
+      const char* type = kv.value().is<JsonArray>() ? "A" : (kv.value().is<JsonObject>() ? "O" : "S");
+      const int n = snprintf(keys + kl, sizeof(keys) - kl, "%s:%s ", kv.key().c_str(), type);
+      if (n < 0) break;
+      kl += static_cast<size_t>(n);
+      if (kl >= sizeof(keys)) {
+        kl = sizeof(keys) - 1;
+        keys[kl] = '\0';
+        break;
+      }
     }
-    LOG_INF("ZLIB", "parse: HTTP %d success=%d keys=[%s]", status, (doc["success"] | -1), keys.c_str());
+    LOG_INF("ZLIB", "parse: HTTP %d success=%d keys=[%s]", status, (doc["success"] | -1), keys);
   }
   if ((doc["success"] | 1) == 0) {
     std::string msg = pluginhttp::variantToString(doc["error"]);
