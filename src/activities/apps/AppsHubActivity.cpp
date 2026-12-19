@@ -40,6 +40,7 @@
 #include "activities/security/WifiHeatMapActivity.h"
 #include "activities/security/WifiScannerActivity.h"
 #include "activities/security/WifiTestActivity.h"
+#include "activities/games/TamagotchiP1Activity.h"
 #include "activities/tools/CountdownActivity.h"
 #include "activities/tools/WakeOnLanActivity.h"
 #include "activities/tools/WeatherActivity.h"
@@ -100,6 +101,8 @@ void AppsHubActivity::buildCategories() {
   games.entries = {
       {"Tamagotchi", "Virtual pet: feed, play, clean",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<TamagotchiActivity>(r, m); }},
+      {"Tamagotchi P1", "The original 1996 device (emulated, needs ROM)",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<TamagotchiP1Activity>(r, m); }},
       {"Casino", "Slots, blackjack, roulette + lootbox",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<CasinoActivity>(r, m); }},
       {"Chess", "Play against the device",

@@ -1,0 +1,468 @@
+#include "TamagotchiP1Activity.h"
+
+#include <Arduino.h>
+#include <GfxRenderer.h>
+#include <HalStorage.h>
+#include <cstring>
+
+/* TamaLib is a C library - without C linkage the names mangle and the link
+ * step cannot find cpu.c/hw.c/tamalib.c's symbols. */
+extern "C" {
+#include <tamalib.h>
+}
+
+#include "MappedInputManager.h"
+#include "components/UITheme.h"
+#include "fontIds.h"
+
+namespace {
+
+constexpr int SIDE_MARGIN_X = 20;
+constexpr char ROM_PATH[] = "/.crosspoint/tamagotchi-p1.bin";
+constexpr char SAVE_PATH[] = "/.crosspoint/tamagotchi-p1.sav";
+constexpr uint32_t SAVE_MAGIC = 0x54315331u;  // 'T1S1'
+constexpr int LCD_W = 32;
+constexpr int LCD_H = 16;
+constexpr int SCALE = 12;         // 384x192 pet area on the panel
+constexpr unsigned long SLICE_MS = 8;   // emulation time slice per loop pass
+constexpr int MAX_STEPS_PER_SLICE = 1200;
+constexpr unsigned long RENDER_INTERVAL_MS = 500;  // e-ink: ~2 fps max
+constexpr unsigned long SAVE_INTERVAL_MS = 30000;
+constexpr unsigned long BUTTON_HOLD_MS = 180;      // momentary press length
+
+// ---- TamaLib HAL: the LCD buffers the emulated machine writes into --------
+
+uint8_t gLcdRows[LCD_H][LCD_W / 8];
+uint8_t gLcdIcons = 0;
+bool gScreenDirty = false;
+
+timestamp_t tamaGetTimestamp() { return static_cast<timestamp_t>(micros()); }
+
+void tamaSleepUntil(timestamp_t ts) {
+  // Wrap-safe signed comparison; the emulated clock (32.768 kHz) is far
+  // slower than the C3 executes instructions, so short busy-waits are exact.
+  while (static_cast<int32_t>(micros() - ts) < 0) {
+    delayMicroseconds(8);
+  }
+}
+
+void tamaUpdateScreen() { gScreenDirty = true; }
+
+void tamaSetLcdMatrix(u8_t x, u8_t y, bool_t val) {
+  if (x >= LCD_W || y >= LCD_H) return;
+  uint8_t& byte = gLcdRows[y][x >> 3];
+  const uint8_t mask = static_cast<uint8_t>(1u << (x & 7));
+  if (val) {
+    byte |= mask;
+  } else {
+    byte &= static_cast<uint8_t>(~mask);
+  }
+  gScreenDirty = true;
+}
+
+void tamaSetLcdIcon(u8_t icon, bool_t val) {
+  if (icon >= 8) return;
+  const uint8_t mask = static_cast<uint8_t>(1u << icon);
+  if (val) {
+    gLcdIcons |= mask;
+  } else {
+    gLcdIcons &= static_cast<uint8_t>(~mask);
+  }
+  gScreenDirty = true;
+}
+
+void tamaHalt() {}
+void* tamaMalloc(u32_t size) { return malloc(size); }
+void tamaFree(void* p) { free(p); }
+bool_t tamaLogEnabled(log_level_t) { return false; }
+void tamaLog(log_level_t, char*, ...) {}
+void tamaSetFrequency(u32_t) {}     // no buzzer on the X3
+void tamaPlayFrequency(bool_t) {}
+int tamaHandler() { return 0; }     // step() mode: mainloop never runs
+
+hal_t gTamaHal = {tamaMalloc,
+                  tamaFree,
+                  tamaHalt,
+                  tamaLogEnabled,
+                  tamaLog,
+                  tamaSleepUntil,
+                  tamaGetTimestamp,
+                  tamaUpdateScreen,
+                  tamaSetLcdMatrix,
+                  tamaSetLcdIcon,
+                  tamaSetFrequency,
+                  tamaPlayFrequency,
+                  tamaHandler};
+
+// Flat, binary save of the whole emulated machine. state_t is a pointer VIEW
+// of TamaLib's internals; every field is copied through those pointers.
+struct P1Save {
+  uint32_t magic;
+  uint32_t memSize;  // MEM_BUFFER_SIZE at write time
+  u13_t pc;
+  u12_t x;
+  u12_t y;
+  u4_t a;
+  u4_t b;
+  u5_t np;
+  u8_t sp;
+  u4_t flags;
+  u32_t tickCounter;
+  u32_t clkTimers[9];  // 2/4/8/16/32/64/128/256 Hz + program timer
+  bool_t progTimerEnabled;
+  u8_t progTimerData;
+  u8_t progTimerRld;
+  u32_t callDepth;
+  bool_t cpuHalted;
+  uint8_t irqBlob[sizeof(interrupt_t) * INT_SLOT_NUM];
+  uint8_t memBlob[MEM_BUFFER_SIZE];
+};
+
+}  // namespace
+
+TamagotchiP1Activity::~TamagotchiP1Activity() {
+  if (emulationReady) {
+    tamalib_release();
+    emulationReady = false;
+  }
+  if (program) {
+    free(program);
+    program = nullptr;
+  }
+}
+
+const char* TamagotchiP1Activity::romPath() { return ROM_PATH; }
+const char* TamagotchiP1Activity::savePath() { return SAVE_PATH; }
+
+// ---- ROM loading ----------------------------------------------------------
+
+bool TamagotchiP1Activity::loadRom() {
+  Storage.mkdir("/.crosspoint");
+  if (!Storage.exists(ROM_PATH)) {
+    errorMessage = std::string(ROM_PATH) + " not found";
+    return false;
+  }
+  // Explicit binary read (fileSize + read): the ROM is raw firmware bytes,
+  // not text - readFile()'s String path is not guaranteed binary-safe.
+  auto file = Storage.open(ROM_PATH, O_RDONLY);
+  if (!file) {
+    errorMessage = "Cannot open ROM file";
+    return false;
+  }
+  const size_t n = file.fileSize();
+  if (n == 0) {
+    errorMessage = "ROM file is empty";
+    file.close();
+    return false;
+  }
+  uint8_t* tmp = static_cast<uint8_t*>(malloc(n));
+  if (!tmp) {
+    errorMessage = "Out of memory for ROM";
+    file.close();
+    return false;
+  }
+  const size_t got = file.read(tmp, n);
+  file.close();
+  if (got != n) {
+    free(tmp);
+    errorMessage = "Short read: " + std::to_string(got) + " of " + std::to_string(n) + " B";
+    return false;
+  }
+  if (n > 1 && tmp[0] == 'P' && tmp[1] == 'K') {
+    free(tmp);
+    errorMessage = "File is a ZIP - extract the raw ROM";
+    return false;
+  }
+  program = static_cast<uint16_t*>(malloc(6144 * sizeof(uint16_t)));
+  if (!program) {
+    free(tmp);
+    errorMessage = "Out of memory for ROM";
+    return false;
+  }
+  if (n == 12288) {
+    // 6144 x 12-bit words as little-endian uint16 (the common dump form)
+    memcpy(program, tmp, n);
+  } else if (n == 9216) {
+    // 12-bit packed stream (LSB-first): unpack every word from a 3-byte window
+    for (int i = 0; i < 6144; i++) {
+      const size_t bit = static_cast<size_t>(i) * 12;
+      const size_t b = bit / 8;
+      const uint32_t v = static_cast<uint32_t>(tmp[b]) |
+                         (static_cast<uint32_t>(tmp[b + 1]) << 8) |
+                         (static_cast<uint32_t>(tmp[b + 2]) << 16);
+      program[i] = static_cast<uint16_t>((v >> (bit % 8)) & 0x0FFFu);
+    }
+  } else if (n == 16384) {
+    // 12-bit words inside 16-bit containers
+    for (int i = 0; i < 6144; i++) {
+      program[i] = static_cast<uint16_t>((tmp[2 * i] | (tmp[2 * i + 1] << 8)) & 0x0FFFu);
+    }
+  } else {
+    free(tmp);
+    free(program);
+    program = nullptr;
+    errorMessage = "Unknown ROM size: " + std::to_string(n) + " B";
+    return false;
+  }
+  free(tmp);
+  return true;
+}
+
+// ---- Save / load -----------------------------------------------------------
+
+void TamagotchiP1Activity::saveState() {
+  if (!emulationReady) return;
+  state_t* st = cpu_get_state();
+  if (!st) return;
+  P1Save s;
+  memset(&s, 0, sizeof(s));
+  s.magic = SAVE_MAGIC;
+  s.memSize = MEM_BUFFER_SIZE;
+  s.pc = *st->pc;
+  s.x = *st->x;
+  s.y = *st->y;
+  s.a = *st->a;
+  s.b = *st->b;
+  s.np = *st->np;
+  s.sp = *st->sp;
+  s.flags = *st->flags;
+  s.tickCounter = *st->tick_counter;
+  s.clkTimers[0] = *st->clk_timer_2hz_timestamp;
+  s.clkTimers[1] = *st->clk_timer_4hz_timestamp;
+  s.clkTimers[2] = *st->clk_timer_8hz_timestamp;
+  s.clkTimers[3] = *st->clk_timer_16hz_timestamp;
+  s.clkTimers[4] = *st->clk_timer_32hz_timestamp;
+  s.clkTimers[5] = *st->clk_timer_64hz_timestamp;
+  s.clkTimers[6] = *st->clk_timer_128hz_timestamp;
+  s.clkTimers[7] = *st->clk_timer_256hz_timestamp;
+  s.clkTimers[8] = *st->prog_timer_timestamp;
+  s.progTimerEnabled = *st->prog_timer_enabled;
+  s.progTimerData = *st->prog_timer_data;
+  s.progTimerRld = *st->prog_timer_rld;
+  s.callDepth = *st->call_depth;
+  s.cpuHalted = *st->cpu_halted;
+  memcpy(s.irqBlob, st->interrupts, sizeof(s.irqBlob));
+  memcpy(s.memBlob, st->memory, MEM_BUFFER_SIZE);
+  auto file = Storage.open(SAVE_PATH, O_WRITE | O_CREAT | O_TRUNC);
+  if (file) {
+    file.write(reinterpret_cast<const uint8_t*>(&s), sizeof(s));
+    file.close();
+  }
+}
+
+bool TamagotchiP1Activity::loadSave() {
+  if (!Storage.exists(SAVE_PATH)) return false;
+  auto file = Storage.open(SAVE_PATH, O_READ);
+  if (!file) return false;
+  P1Save s;
+  const int got = file.read(&s, sizeof(s));
+  file.close();
+  if (got != static_cast<int>(sizeof(s))) return false;
+  if (s.magic != SAVE_MAGIC || s.memSize != MEM_BUFFER_SIZE) return false;
+  state_t* st = cpu_get_state();
+  if (!st) return false;
+  *st->pc = s.pc;
+  *st->x = s.x;
+  *st->y = s.y;
+  *st->a = s.a;
+  *st->b = s.b;
+  *st->np = s.np;
+  *st->sp = s.sp;
+  *st->flags = s.flags;
+  *st->tick_counter = s.tickCounter;
+  *st->clk_timer_2hz_timestamp = s.clkTimers[0];
+  *st->clk_timer_4hz_timestamp = s.clkTimers[1];
+  *st->clk_timer_8hz_timestamp = s.clkTimers[2];
+  *st->clk_timer_16hz_timestamp = s.clkTimers[3];
+  *st->clk_timer_32hz_timestamp = s.clkTimers[4];
+  *st->clk_timer_64hz_timestamp = s.clkTimers[5];
+  *st->clk_timer_128hz_timestamp = s.clkTimers[6];
+  *st->clk_timer_256hz_timestamp = s.clkTimers[7];
+  *st->prog_timer_timestamp = s.clkTimers[8];
+  *st->prog_timer_enabled = s.progTimerEnabled;
+  *st->prog_timer_data = s.progTimerData;
+  *st->prog_timer_rld = s.progTimerRld;
+  *st->call_depth = s.callDepth;
+  *st->cpu_halted = s.cpuHalted;
+  memcpy(st->interrupts, s.irqBlob, sizeof(s.irqBlob));
+  memcpy(st->memory, s.memBlob, MEM_BUFFER_SIZE);
+  // Re-drive the LCD/icon buffers from the restored display memory.
+  cpu_refresh_hw();
+  gScreenDirty = true;
+  return true;
+}
+
+// ---- Activity lifecycle ----------------------------------------------------
+
+void TamagotchiP1Activity::onEnter() {
+  Activity::onEnter();
+  status = ST_NO_ROM;
+  errorMessage.clear();
+  emulationReady = false;
+  memset(gLcdRows, 0, sizeof(gLcdRows));
+  gLcdIcons = 0;
+  gScreenDirty = false;
+  pressedButton = -1;
+  if (loadRom()) {
+    tamalib_register_hal(&gTamaHal);
+    if (tamalib_init(program, nullptr, 1000000)) {
+      tamalib_set_framerate(2);
+      emulationReady = true;
+      status = ST_RUNNING;
+      loadSave();  // no save -> the ROM boots fresh (egg / clock setup)
+    } else {
+      errorMessage = "Emulator init failed";
+      status = ST_LOAD_ERROR;
+    }
+  }
+  startedMs = millis();
+  lastSaveMs = millis();
+  lastRenderMs = 0;
+  requestUpdate();
+}
+
+void TamagotchiP1Activity::onExit() {
+  if (emulationReady) {
+    saveState();
+    tamalib_release();
+    emulationReady = false;
+  }
+  if (program) {
+    free(program);
+    program = nullptr;
+  }
+  Activity::onExit();
+}
+
+void TamagotchiP1Activity::prepareForSleep() { saveState(); }
+
+void TamagotchiP1Activity::loop() {
+  if (status != ST_RUNNING) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) finish();
+    return;
+  }
+
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    saveState();
+    finish();
+    return;
+  }
+
+  // Time-sliced emulation: every step paces itself to its real-time deadline
+  // through the HAL sleep_until; behind schedule the steps run without
+  // waiting and catch up. 8 ms slices keep input/render responsive.
+  const unsigned long sliceStart = millis();
+  int steps = 0;
+  while (steps < MAX_STEPS_PER_SLICE && millis() - sliceStart < SLICE_MS) {
+    tamalib_step();
+    steps++;
+  }
+
+  // Momentary buttons: release the pending press after BUTTON_HOLD_MS.
+  if (pressedButton >= 0 && millis() >= releaseAtMs) {
+    hw_set_button(static_cast<button_t>(pressedButton), BTN_STATE_RELEASED);
+    pressedButton = -1;
+  }
+  pollButtons();
+
+  if (gScreenDirty && millis() - lastRenderMs > RENDER_INTERVAL_MS) {
+    lastRenderMs = millis();
+    gScreenDirty = false;
+    requestUpdate();
+  }
+
+  if (millis() - lastSaveMs > SAVE_INTERVAL_MS) {
+    lastSaveMs = millis();
+    saveState();
+  }
+}
+
+void TamagotchiP1Activity::pollButtons() {
+  int btn = -1;
+  if (mappedInput.wasReleased(MappedInputManager::Button::NavPrevious)) {
+    btn = BTN_LEFT;
+  } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    btn = BTN_MIDDLE;
+  } else if (mappedInput.wasReleased(MappedInputManager::Button::NavNext)) {
+    btn = BTN_RIGHT;
+  }
+  if (btn >= 0) {
+    if (pressedButton >= 0) {
+      hw_set_button(static_cast<button_t>(pressedButton), BTN_STATE_RELEASED);
+    }
+    hw_set_button(static_cast<button_t>(btn), BTN_STATE_PRESSED);
+    pressedButton = btn;
+    releaseAtMs = millis() + BUTTON_HOLD_MS;
+  }
+}
+
+// ---- Rendering -------------------------------------------------------------
+
+void TamagotchiP1Activity::renderPet() {
+  const int W = renderer.getScreenWidth();
+  const int H = renderer.getScreenHeight();
+  const int lw = LCD_W * SCALE;
+  const int lh = LCD_H * SCALE;
+  const int x0 = (W - lw) / 2;
+  const int y0 = (H - lh) / 2 + 10;
+
+  // Panel bezel around the pet LCD.
+  renderer.drawRect(x0 - 8, y0 - 8, lw + 16, lh + 16, true);
+  for (int y = 0; y < LCD_H; y++) {
+    for (int x = 0; x < LCD_W; x++) {
+      if (gLcdRows[y][x >> 3] & (1u << (x & 7))) {
+        renderer.fillRect(x0 + x * SCALE, y0 + y * SCALE, SCALE, SCALE, true);
+      }
+    }
+  }
+
+  // Icon strip: the 8 emulated LCD icons as filled/outlined cells. (The
+  // original glass has fixed glyph shapes; v1 shows presence only.)
+  const int iconW = 26;
+  const int gap = 10;
+  const int stripW = 8 * iconW + 7 * gap;
+  int ix = (W - stripW) / 2;
+  const int iy = y0 - 8 - 40;
+  for (int i = 0; i < 8; i++) {
+    renderer.drawRect(ix, iy, iconW, iconW, true);
+    if (gLcdIcons & (1u << i)) {
+      renderer.fillRect(ix + 5, iy + 5, iconW - 10, iconW - 10, true);
+    }
+    ix += iconW + gap;
+  }
+}
+
+void TamagotchiP1Activity::render(RenderLock&&) {
+  renderer.clearScreen();
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int W = renderer.getScreenWidth();
+  const int H = renderer.getScreenHeight();
+
+  renderer.drawCenteredText(UI_12_FONT_ID, metrics.topPadding + 6, "Tamagotchi P1", true, EpdFontFamily::BOLD);
+  renderer.fillRect(SIDE_MARGIN_X, metrics.topPadding + 32, W - 2 * SIDE_MARGIN_X, 2, true);
+
+  const int hintY = H - metrics.topPadding - metrics.buttonHintsHeight - 22;
+
+  if (status == ST_RUNNING) {
+    renderPet();
+    renderer.drawCenteredText(SMALL_FONT_ID, hintY,
+                              "Prev/OK/Next: pet buttons - Back: save+exit", true);
+  } else {
+    // Hint screen: the emulator is complete, the ROM (Bandai copyright) is
+    // the user's part.
+    int y = H / 2 - 60;
+    renderer.drawCenteredText(UI_10_FONT_ID, y, status == ST_LOAD_ERROR ? "Could not start" : "ROM missing",
+                              true, EpdFontFamily::BOLD);
+    y += 34;
+    if (!errorMessage.empty()) {
+      renderer.drawCenteredText(SMALL_FONT_ID, y, errorMessage.c_str(), true);
+      y += 26;
+    }
+    renderer.drawCenteredText(SMALL_FONT_ID, y, "Put the Tamagotchi P1 ROM at:", true);
+    y += 24;
+    renderer.drawCenteredText(SMALL_FONT_ID, y, ROM_PATH, true);
+    renderer.drawCenteredText(SMALL_FONT_ID, hintY, "Back: exit", true);
+  }
+
+  renderer.displayBuffer();
+}

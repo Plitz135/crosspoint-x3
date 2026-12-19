@@ -1,0 +1,68 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "activities/Activity.h"
+
+// Tamagotchi P1 (1996) - the ORIGINAL device, emulated with vendored TamaLib
+// (lib/tamalib, GPLv2). The game firmware (ROM, ~9-12 KB, "tama.bin") is NOT
+// part of this project (Bandai copyright); the user provides it at
+// /.crosspoint/tamagotchi-p1.bin. Without the ROM the activity shows a hint
+// screen instead of the pet.
+//
+// Emulation pacing: TamaLib's CPU self-paces through the HAL sleep_until
+// (microsecond timestamps from micros()); loop() runs each step in short
+// time-sliced bursts so the emulated clock keeps wall time even when the
+// activity loop only runs ~50-100 Hz.
+//
+// Display: the 32x16 pixel LCD (+8 icons) is buffered by the HAL and drawn
+// scaled onto the e-ink panel at most ~2x/second (E-Ink cannot do the
+// emulated 30 fps; the original LCD was slow too).
+//
+// Save: state_t is a pointer VIEW of the whole emulated machine; every field
+// is copied to/from a flat binary save on the SD (autosave + on exit).
+class TamagotchiP1Activity final : public Activity {
+ public:
+  TamagotchiP1Activity(GfxRenderer& renderer, MappedInputManager& mappedInput)
+      : Activity("Tamagotchi P1", renderer, mappedInput) {}
+  ~TamagotchiP1Activity() override;
+
+  void onEnter() override;
+  void onExit() override;
+  void prepareForSleep() override;
+  void loop() override;
+  void render(RenderLock&&) override;
+  bool preventAutoSleep() override { return true; }
+
+ private:
+  enum Status { ST_NO_ROM, ST_RUNNING, ST_LOAD_ERROR };
+
+  Status status = ST_NO_ROM;
+  std::string errorMessage;
+
+  // Emulated machine (heap: 12 KB program buffer lives only while open)
+  uint16_t* program = nullptr;   // 6144 x 12-bit words as u12_t
+  bool emulationReady = false;
+
+  // LCD framebuffer as seen by the HAL (32 cols x 16 rows, 8 icons)
+  uint8_t lcdRows[16][4];
+  uint8_t lcdIcons = 0;
+  bool screenDirty = false;
+
+  // Button press simulation (momentary, like the real device)
+  int pressedButton = -1;          // BTN_LEFT/MIDDLE/RIGHT index, -1 = none
+  unsigned long releaseAtMs = 0;
+
+  unsigned long lastSaveMs = 0;
+  unsigned long lastRenderMs = 0;
+  unsigned long startedMs = 0;
+
+  bool loadRom();
+  bool loadSave();
+  void saveState();
+  void renderPet();
+  void pollButtons();
+  static const char* romPath();
+  static const char* savePath();
+};
