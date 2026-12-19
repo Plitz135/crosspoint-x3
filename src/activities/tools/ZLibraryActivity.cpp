@@ -4,6 +4,7 @@
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
+#include <Logging.h>
 #include <SecureHttpClient.h>
 #include <WiFi.h>
 #include <cstdio>
@@ -70,6 +71,56 @@ std::string trimSpaces(std::string s) {
   if (b == std::string::npos) return "";
   const size_t e = s.find_last_not_of(' ');
   return s.substr(b, e - b + 1);
+}
+
+// Adds (or extends) a cookie inside the request headers.
+void addCookieValue(pluginhttp::Headers& headers, const std::string& cookie) {
+  for (auto& kv : headers) {
+    if (strcasecmp(kv.first.c_str(), "cookie") == 0) {
+      kv.second = kv.second.empty() ? cookie : kv.second + "; " + cookie;
+      return;
+    }
+  }
+  headers.emplace_back("Cookie", cookie);
+}
+
+// Value of a cookie (name=...) from the set-cookie response headers, or "".
+std::string cookieFromResponse(const pluginhttp::Headers& response, const char* nameWithEquals) {
+  const size_t n = strlen(nameWithEquals);
+  for (const auto& kv : response) {
+    if (strcasecmp(kv.first.c_str(), "set-cookie") != 0) continue;
+    if (kv.second.compare(0, n, nameWithEquals) != 0) continue;
+    const size_t semi = kv.second.find(';');
+    return kv.second.substr(0, semi == std::string::npos ? kv.second.size() : semi);
+  }
+  return "";
+}
+
+// The DiamWall challenge page carries dwid=<hex> in plaintext; extract it.
+std::string extractDwid(const String& body) {
+  const int pos = body.indexOf("dwid=");
+  if (pos < 0) return "";
+  std::string val;
+  for (size_t i = static_cast<size_t>(pos) + 5; i < body.length(); i++) {
+    const char c = body.charAt(i);
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+      val += c;
+    } else if (!val.empty()) {
+      break;
+    }
+  }
+  return val;
+}
+
+// Serial-trace one response: status + body prefix. Auth URLs stay unlogged.
+void logResponse(const std::string& url, int status, const String& out) {
+  if (url.find("login") != std::string::npos || url.find("password") != std::string::npos) {
+    LOG_INF("ZLIB", "  (auth response, %u B)", static_cast<unsigned>(out.length()));
+    return;
+  }
+  String prefix = out;
+  if (prefix.length() > 140) prefix = prefix.substring(0, 140);
+  LOG_INF("ZLIB", "  status=%d %u B body: %s", status, static_cast<unsigned>(out.length()), prefix.c_str());
 }
 
 }  // namespace
@@ -259,10 +310,12 @@ bool ZLibraryActivity::tlsRoom() {
 
 // --- HTTP with DiamWall retry ----------------------------------------------
 
-// One pluginhttp request, plus the DiamWall handshake some mirrors require:
-// the first answer is a 3xx with a __diamwall cookie; replaying the request
-// with that cookie passes the wall. Returns the final HTTP status, -1 on
-// transport failure.
+// One pluginhttp request with up to two DiamWall retries:
+//   hop 1: 3xx + __diamwall cookie -> replay with that cookie
+//   hop 2: challenge page (e.g. HTTP 517) exposing dwid=<hex> in plaintext
+//          -> replay once more with wall + dwid cookies
+// Returns the final HTTP status, -1 on transport failure. Every hop is
+// traced to the serial log (request line + status + body prefix).
 int ZLibraryActivity::apiCall(const std::string& method, const std::string& url, const std::string& body,
                               const std::vector<std::pair<std::string, std::string>>& headers, String& out,
                               std::vector<std::pair<std::string, std::string>>* respHeaders) {
@@ -275,42 +328,42 @@ int ZLibraryActivity::apiCall(const std::string& method, const std::string& url,
   out.remove(0);
   int status = pluginhttp::request(httpSession.get(), url, method, body, reqHeaders, out, MAX_RESPONSE, &response,
                                    nullptr);
+  LOG_INF("ZLIB", "api %s %s -> %d", method.c_str(), url.c_str(), status);
+  logResponse(url, status, out);
+
+  if (status >= 300 && status < 400) {
+    const std::string wall = cookieFromResponse(response, "__diamwall=");
+    if (!wall.empty()) {
+      pluginhttp::Headers retry(reqHeaders);
+      addCookieValue(retry, wall);
+      pluginhttp::Headers retryResp;
+      out.remove(0);
+      status = pluginhttp::request(httpSession.get(), url, method, body, retry, out, MAX_RESPONSE, &retryResp,
+                                   nullptr);
+      LOG_INF("ZLIB", "  wall retry -> %d", status);
+      logResponse(url, status, out);
+      response = retryResp;
+    }
+  }
+
+  if (status >= 300) {
+    const std::string dwid = extractDwid(out);
+    if (!dwid.empty()) {
+      pluginhttp::Headers retry(reqHeaders);
+      const std::string wall = cookieFromResponse(response, "__diamwall=");
+      if (!wall.empty()) addCookieValue(retry, wall);
+      addCookieValue(retry, "dwid=" + dwid);
+      pluginhttp::Headers retryResp;
+      out.remove(0);
+      status = pluginhttp::request(httpSession.get(), url, method, body, retry, out, MAX_RESPONSE, &retryResp,
+                                   nullptr);
+      LOG_INF("ZLIB", "  dwid retry -> %d", status);
+      logResponse(url, status, out);
+      response = retryResp;
+    }
+  }
+
   if (respHeaders) *respHeaders = response;
-  if (status < 300 || status >= 400) return status;
-
-  std::string wall;
-  for (const auto& kv : response) {
-    if (strcasecmp(kv.first.c_str(), "set-cookie") != 0) continue;
-    if (kv.second.rfind("__diamwall=", 0) != 0) continue;
-    const size_t semi = kv.second.find(';');
-    wall = kv.second.substr(0, semi == std::string::npos ? kv.second.size() : semi);
-  }
-  if (wall.empty()) return status;
-
-  pluginhttp::Headers retry(reqHeaders);
-  std::string cookie = wall;
-  bool foundCookieHeader = false;
-  for (const auto& kv : reqHeaders) {
-    if (strcasecmp(kv.first.c_str(), "cookie") == 0) {
-      foundCookieHeader = true;
-      if (!kv.second.empty()) cookie = kv.second + "; " + wall;
-      break;
-    }
-  }
-  if (foundCookieHeader) {
-    for (auto& kv : retry) {
-      if (strcasecmp(kv.first.c_str(), "cookie") == 0) {
-        kv.second = cookie;
-        break;
-      }
-    }
-  } else {
-    retry.emplace_back("Cookie", cookie);
-  }
-  pluginhttp::Headers retryResp;
-  out.remove(0);
-  status = pluginhttp::request(httpSession.get(), url, method, body, retry, out, MAX_RESPONSE, &retryResp, nullptr);
-  if (respHeaders) *respHeaders = retryResp;
   return status;
 }
 
@@ -452,8 +505,21 @@ int ZLibraryActivity::parseBooksResponse(int status, const String& out) {
   }
   JsonDocument doc;
   if (deserializeJson(doc, out) != DeserializationError::Ok) {
+    LOG_INF("ZLIB", "parse: not JSON (HTTP %d)", status);
     setStatus("Bad response (HTTP " + std::to_string(status) + ")", true);
     return SEARCH_FAIL;
+  }
+  {
+    // Trace the response shape: top-level keys + types (values stay out of
+    // the log except the success flag).
+    String keys;
+    for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
+      keys += kv.key().c_str();
+      keys += ':';
+      keys += kv.value().is<JsonArray>() ? "array" : (kv.value().is<JsonObject>() ? "object" : "scalar");
+      keys += ' ';
+    }
+    LOG_INF("ZLIB", "parse: HTTP %d success=%d keys=[%s]", status, (doc["success"] | -1), keys.c_str());
   }
   if ((doc["success"] | 1) == 0) {
     std::string msg = pluginhttp::variantToString(doc["error"]);
