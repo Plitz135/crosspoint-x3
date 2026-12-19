@@ -3,8 +3,10 @@
 #include <ArduinoJson.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
+#include <WiFi.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "MappedInputManager.h"
 #include "activities/ActivityResult.h"
@@ -12,10 +14,12 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "network/HttpDownloader.h"
+#include "util/SavedWiFiConnect.h"
 
 namespace {
 constexpr char CONFIG_PATH[] = "/.crosspoint/weather.json";
 constexpr int SIDE_MARGIN = 20;
+constexpr uint32_t MIN_FETCH_HEAP = 25000;
 
 // WMO weather interpretation codes -> short English labels.
 const char* wmoLabel(int code) {
@@ -61,7 +65,6 @@ void WeatherActivity::onEnter() {
   state = MAIN;
   fetchPending = false;
   if (!haveConfig) {
-    // First run: try to locate via IP geolocation.
     setStatus("Locating via IP...");
     startFetch();
   }
@@ -84,7 +87,6 @@ void WeatherActivity::loadConfig() {
   const char* name = doc["name"];
   city = name ? name : "";
   haveConfig = (lat != 0.0 || lon != 0.0);
-  // Cached conditions (for offline display)
   if (doc["temp"].is<float>() && doc["code"].is<int>()) {
     tempC = doc["temp"];
     apparentC = doc["apparent"] | 0.0;
@@ -125,6 +127,20 @@ void WeatherActivity::setStatus(const std::string& msg) {
 }
 
 void WeatherActivity::startFetch() {
+  fetchStage = haveConfig ? STAGE_WEATHER : STAGE_GEO;
+  if (WiFi.status() != WL_CONNECTED) {
+    // Radio down: auto-connect first, fetch only once associated. Fetching
+    // while the WiFi stack is not up panics the HTTP client (see crash report).
+    if (!SavedWiFi::startConnect()) {
+      setStatus("No saved WiFi - connect in Settings");
+      requestUpdate();
+      return;
+    }
+    connectDeadlineMs = millis() + 20000;
+    state = WIFI_CONNECTING;
+    requestUpdate();
+    return;
+  }
   state = FETCHING;
   fetchPending = true;
   requestUpdate();
@@ -134,56 +150,55 @@ bool WeatherActivity::fetchInto(const std::string& url, std::string& out) {
   out.clear();
   const bool ok = HttpDownloader::fetchUrl(url, [&out](const uint8_t* data, size_t len) -> bool {
     out.append(reinterpret_cast<const char*>(data), len);
-    return true;  // keep receiving
+    return true;
   });
   return ok && !out.empty();
 }
 
-void WeatherActivity::doFetch() {
+bool WeatherActivity::fetchGeolocation() {
   std::string content;
-  if (!haveConfig) {
-    // Geolocation first (ip-api.com, plain HTTP, no key)
-    if (!fetchInto("http://ip-api.com/json/", content)) {
-      setStatus("Auto-location failed - OK to set manually");
-      return;
-    }
-    JsonDocument doc;
-    if (deserializeJson(doc, content) != DeserializationError::Ok ||
-        strcmp(doc["status"] | "", "success") != 0) {
-      setStatus("Auto-location failed - OK to set manually");
-      return;
-    }
-    lat = doc["lat"] | 0.0;
-    lon = doc["lon"] | 0.0;
-    const char* c = doc["city"];
-    city = c ? c : "";
-    haveConfig = true;
-    saveConfig();
-    setStatus(("Location: " + city).c_str());
+  if (!fetchInto("http://ip-api.com/json/", content)) {
+    setStatus("Auto-location failed - OK to set manually");
+    return false;
   }
+  JsonDocument doc;
+  if (deserializeJson(doc, content) != DeserializationError::Ok ||
+      strcmp(doc["status"] | "", "success") != 0) {
+    setStatus("Auto-location failed - OK to set manually");
+    return false;
+  }
+  lat = doc["lat"] | 0.0;
+  lon = doc["lon"] | 0.0;
+  const char* c = doc["city"];
+  city = c ? c : "";
+  haveConfig = true;
+  saveConfig();
+  setStatus(("Location: " + city).c_str());
+  return true;
+}
 
-  // Current conditions from Open-Meteo (plain HTTP keeps the TLS heap free)
+bool WeatherActivity::fetchWeather() {
+  std::string content;
   char url[256];
   snprintf(url, sizeof(url),
            "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
            "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
            "&timezone=auto",
            lat, lon);
-  content.clear();
   if (!fetchInto(url, content)) {
     setStatus(haveData ? "Fetch failed - showing cached" : "Fetch failed");
     fresh = false;
-    return;
+    return false;
   }
   JsonDocument doc;
   if (deserializeJson(doc, content) != DeserializationError::Ok) {
     setStatus("Bad response - keeping cached");
-    return;
+    return false;
   }
   JsonVariantConst cur = doc["current"];
   if (!cur) {
     setStatus("Unexpected response - keeping cached");
-    return;
+    return false;
   }
   tempC = cur["temperature_2m"] | 0.0;
   humidity = cur["relative_humidity_2m"] | 0.0;
@@ -194,6 +209,7 @@ void WeatherActivity::doFetch() {
   fresh = true;
   saveConfig();
   setStatus("Updated");
+  return true;
 }
 
 void WeatherActivity::promptLocation() {
@@ -203,7 +219,6 @@ void WeatherActivity::promptLocation() {
         if (result.isCancelled) return;
         const auto& kr = std::get<KeyboardResult>(result.data);
         double la = 0.0, lo = 0.0;
-        // Expect "52.52,13.40"
         if (sscanf(kr.text.c_str(), "%lf,%lf", &la, &lo) == 2 && la >= -90.0 && la <= 90.0 && lo >= -180.0 &&
             lo <= 180.0) {
           lat = la;
@@ -211,7 +226,7 @@ void WeatherActivity::promptLocation() {
           city.clear();
           haveConfig = true;
           saveConfig();
-          setStatus("Location set - fetching...");
+          setStatus("Location set");
           startFetch();
         } else {
           setStatus("Invalid - use '52.52,13.40'");
@@ -221,15 +236,56 @@ void WeatherActivity::promptLocation() {
 }
 
 void WeatherActivity::loop() {
+  // Stage 1: wait (non-blocking) for the auto-connection started in startFetch.
+  if (state == WIFI_CONNECTING) {
+    if (WiFi.status() == WL_CONNECTED) {
+      state = FETCHING;
+      fetchPending = true;
+      requestUpdate();
+      return;
+    }
+    if (millis() >= connectDeadlineMs) {
+      state = MAIN;
+      setStatus("WiFi connect failed");
+      requestUpdate();
+      return;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      state = MAIN;
+      requestUpdate();
+    }
+    return;
+  }
+
+  // Stage 2: run at most ONE blocking fetch per loop iteration (WDT-safe,
+  // mirrors the native OtaUpdateActivity pattern).
   if (fetchPending) {
     fetchPending = false;
-    doFetch();  // blocking; the FETCHING frame is already on the panel
+    if (ESP.getFreeHeap() < MIN_FETCH_HEAP) {
+      setStatus("Low memory - retry shortly");
+      state = MAIN;
+      requestUpdate();
+      return;
+    }
+    const bool ok = (fetchStage == STAGE_GEO) ? fetchGeolocation() : fetchWeather();
+    if (!ok) {
+      state = MAIN;
+      requestUpdate();
+      return;
+    }
+    if (fetchStage == STAGE_GEO) {
+      // Geolocation done - fetch the conditions in the NEXT iteration so the
+      // FETCHING frame reaches the panel in between.
+      fetchStage = STAGE_WEATHER;
+      fetchPending = true;
+      requestUpdate();
+      return;
+    }
     state = MAIN;
     requestUpdate();
     return;
   }
 
-  // Single-screen activity: no list navigation to register.
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     finish();
     return;
@@ -239,7 +295,6 @@ void WeatherActivity::loop() {
       promptLocation();
       return;
     }
-    setStatus("Fetching...");
     startFetch();
   }
 
@@ -258,6 +313,14 @@ void WeatherActivity::render(RenderLock&&) {
 
   renderer.drawCenteredText(UI_12_FONT_ID, metrics.topPadding + 6, "Weather", true, EpdFontFamily::BOLD);
   renderer.fillRect(SIDE_MARGIN, metrics.topPadding + 32, W - 2 * SIDE_MARGIN, 2, true);
+
+  if (state == WIFI_CONNECTING) {
+    renderer.drawCenteredText(UI_10_FONT_ID, H / 2 - 20, "Connecting to WiFi...", true);
+    renderer.drawCenteredText(SMALL_FONT_ID, H - metrics.topPadding - metrics.buttonHintsHeight - 22,
+                              "Back: cancel", true);
+    renderer.displayBuffer();
+    return;
+  }
 
   if (state == FETCHING) {
     const char* dots[] = {"Fetching.", "Fetching..", "Fetching..."};

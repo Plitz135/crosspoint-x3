@@ -13,6 +13,7 @@
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/SavedWiFiConnect.h"
 
 namespace {
 constexpr char CONFIG_PATH[] = "/.crosspoint/wol.json";
@@ -36,6 +37,7 @@ void WakeOnLanActivity::onEnter() {
   view = LIST;
   sel = 0;
   selAction = 0;
+  pendingMac.clear();
   requestUpdate();
 }
 
@@ -54,10 +56,17 @@ void WakeOnLanActivity::loadEntries() {
   JsonArray arr = doc["entries"].as<JsonArray>();
   if (!arr) return;
   for (JsonVariant v : arr) {
-    const char* mac = v["mac"];
-    if (mac) {
+    // Save format is a plain string array; accept legacy {"mac": ...} objects too.
+    std::string macStr;
+    if (v.is<const char*>()) {
+      macStr = v.as<const char*>();
+    } else if (v.is<JsonObjectConst>()) {
+      const char* mac = v["mac"];
+      if (mac) macStr = mac;
+    }
+    if (!macStr.empty()) {
       std::string normalized;
-      if (parseMac(mac, &normalized)) entries.push_back({normalized});
+      if (parseMac(macStr, &normalized)) entries.push_back({normalized});
     }
   }
 }
@@ -96,9 +105,29 @@ bool WakeOnLanActivity::parseMac(const std::string& input, std::string* normaliz
 
 void WakeOnLanActivity::sendWake(const std::string& mac) {
   if (WiFi.status() != WL_CONNECTED) {
-    setStatus("WiFi not connected");
+    // Radio down: auto-connect with the saved network, send as soon as it is
+    // up. (Broadcasting while the WiFi stack is down is useless — and the
+    // Weather tool's crash report showed how the network stack hates that.)
+    pendingMac = mac;
+    if (SavedWiFi::startConnect()) {
+      view = CONNECTING;
+      connectDeadlineMs = millis() + 15000;
+      setStatus("Connecting to WiFi...");
+      requestUpdate();
+    } else {
+      pendingMac.clear();
+      setStatus("No saved WiFi - connect in Settings");
+      requestUpdate();
+    }
     return;
   }
+  sendPacket(mac);
+  view = LIST;
+  sel = 0;
+  setStatus(("Wake-up sent to " + mac).c_str());
+}
+
+void WakeOnLanActivity::sendPacket(const std::string& mac) {
   uint8_t macBytes[6];
   for (int i = 0; i < 6; i++) {
     macBytes[i] = (uint8_t)((hexVal(mac[i * 3]) << 4) | hexVal(mac[i * 3 + 1]));
@@ -180,8 +209,9 @@ void WakeOnLanActivity::activate() {
   }
   if (view == ACTION) {
     if (selAction == 0) {
+      // sendWake decides the view (LIST on success, CONNECTING when the
+      // radio has to come up first).
       sendWake(entries[sel - 1].mac);
-      view = LIST;
       requestUpdate();
     } else {
       view = CONFIRM_DELETE;
@@ -207,6 +237,33 @@ void WakeOnLanActivity::backUp() {
 }
 
 void WakeOnLanActivity::loop() {
+  // WiFi auto-connect in progress: poll (non-blocking), then send.
+  if (view == CONNECTING) {
+    if (WiFi.status() == WL_CONNECTED) {
+      const std::string mac = pendingMac;
+      pendingMac.clear();
+      view = LIST;
+      sel = 0;
+      sendPacket(mac);
+      setStatus(("Wake-up sent to " + mac).c_str());
+      requestUpdate();
+      return;
+    }
+    if (millis() >= connectDeadlineMs) {
+      pendingMac.clear();
+      view = LIST;
+      setStatus("WiFi connect failed");
+      requestUpdate();
+      return;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      pendingMac.clear();
+      view = LIST;
+      requestUpdate();
+    }
+    return;
+  }
+
   if (view != CONFIRM_DELETE) {
     buttonNavigator.onNextPress([this] { moveSelection(+1); });
     buttonNavigator.onPreviousPress([this] { moveSelection(-1); });
@@ -259,6 +316,16 @@ void WakeOnLanActivity::render(RenderLock&&) {
 
   renderer.drawCenteredText(UI_12_FONT_ID, metrics.topPadding + 6, "Wake-on-LAN", true, EpdFontFamily::BOLD);
   renderer.fillRect(SIDE_MARGIN, metrics.topPadding + 32, W - 2 * SIDE_MARGIN, 2, true);
+
+  if (view == CONNECTING) {
+    renderer.drawCenteredText(UI_10_FONT_ID, H / 2 - 30, "Connecting to WiFi...", true);
+    const std::string target = "for " + pendingMac;
+    renderer.drawCenteredText(SMALL_FONT_ID, H / 2 + 10, target.c_str(), true);
+    renderer.drawCenteredText(SMALL_FONT_ID, H - metrics.topPadding - metrics.buttonHintsHeight - 22,
+                              "Back: cancel", true);
+    renderer.displayBuffer();
+    return;
+  }
 
   if (view == CONFIRM_DELETE) {
     char msg[64];

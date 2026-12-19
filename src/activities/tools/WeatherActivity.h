@@ -9,6 +9,12 @@
 // Location: auto-detected once via IP geolocation (ip-api.com), cached in
 // /.crosspoint/weather.json together with the last fetched conditions, so
 // the tool still shows values when offline or the fetch fails.
+//
+// Crash-safety (crash_report.txt 2026-12-19: xQueueSemaphoreTake assert):
+// fetching is only started while WiFi is connected; when the radio is down
+// the activity first auto-connects via SavedWiFi (non-blocking state machine)
+// and runs at most ONE blocking fetch per loop() iteration - the pattern the
+// native OtaUpdateActivity uses.
 class WeatherActivity final : public Activity {
  public:
   WeatherActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
@@ -20,10 +26,13 @@ class WeatherActivity final : public Activity {
   void render(RenderLock&&) override;
 
  private:
-  enum State { MAIN, FETCHING };
+  enum State { MAIN, FETCHING, WIFI_CONNECTING };
+  enum FetchStage { STAGE_GEO, STAGE_WEATHER };
 
   State state = MAIN;
+  FetchStage fetchStage = STAGE_GEO;
   bool fetchPending = false;
+  unsigned long connectDeadlineMs = 0;
 
   // Config (persisted)
   bool haveConfig = false;
@@ -48,10 +57,9 @@ class WeatherActivity final : public Activity {
   void saveConfig();
   void setStatus(const std::string& msg);
   void startFetch();
-  void doFetch();  // blocking; runs from loop() after the FETCHING frame rendered
+  bool fetchGeolocation();
+  bool fetchWeather();
   static bool fetchInto(const std::string& url, std::string& out);
-  void fetchGeolocation();
-  void fetchWeather();
   void promptLocation();
   static const char* wmoText(int code);
 };
