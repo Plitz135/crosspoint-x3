@@ -34,7 +34,10 @@ constexpr char BOOK_DIR[] = "/Books/Z-Library";
 constexpr size_t MAX_RESPONSE = 48 * 1024;
 constexpr int SIDE_MARGIN = 20;
 constexpr int ROW_H = 34;
-constexpr int RESULTS_PER_PAGE = 10;
+// 5 (not 10) per page: a 10-book search response is ~28KB and the response
+// String's geometric growth peaks at ~56KB transiently - above the ~50KB
+// free heap this board has while the app holds a TLS session (OOM -> -1).
+constexpr int RESULTS_PER_PAGE = 5;
 
 // searchPage()/fetchSavedBooks() outcomes
 enum SearchResultCode { SEARCH_OK, SEARCH_RELOGIN, SEARCH_FAIL };
@@ -837,6 +840,12 @@ bool ZLibraryActivity::runTask() {
 void ZLibraryActivity::loop() {
   buttonNavigator.onNextPress([this] { moveSelection(+1); });
   buttonNavigator.onPreviousPress([this] { moveSelection(-1); });
+
+  // Idle states hold no TLS session: the wolfSSL record buffers alone cost
+  // ~35-50KB and this board runs with ~50KB free while the app is open.
+  // The session is rebuilt on the next task (one extra handshake, no
+  // measurable fragmentation at this request rate).
+  if (httpSession && (phase == PHASE_MAIN || phase == PHASE_RESULTS)) httpSession.reset();
 
   // Global WiFi watcher: resolves the auto-connect in ANY phase (a launch-time
   // connect keeps the menu interactive; a task-triggered one resumes the task).
