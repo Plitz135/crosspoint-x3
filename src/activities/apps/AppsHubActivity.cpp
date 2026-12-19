@@ -43,6 +43,7 @@
 #include "activities/tools/CountdownActivity.h"
 #include "activities/tools/WakeOnLanActivity.h"
 #include "activities/tools/WeatherActivity.h"
+#include "activities/tools/ZLibraryActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/RadioManager.h"
@@ -123,6 +124,8 @@ void AppsHubActivity::buildCategories() {
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<WakeOnLanActivity>(r, m); }},
       {"Weather", "Current conditions via Open-Meteo",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<WeatherActivity>(r, m); }},
+      {"Z-Library", "Search, favorites & EPUB downloads",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<ZLibraryActivity>(r, m); }},
   };
 
   // --- Tools > Recon (passive) ---
