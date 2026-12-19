@@ -60,7 +60,16 @@ class ZLibraryActivity final : public Activity {
   };
 
   enum Phase { PHASE_MAIN, PHASE_WIFI, PHASE_WORK, PHASE_RESULTS, PHASE_DOWNLOAD, PHASE_PROFILE };
-  enum Task { TASK_NONE, TASK_LOGIN, TASK_SEARCH, TASK_FAVORITES, TASK_DL_LINK, TASK_DOWNLOAD, TASK_PROFILE };
+  enum Task {
+    TASK_NONE,
+    TASK_LOGIN,
+    TASK_SEARCH,
+    TASK_FAVORITES,
+    TASK_DOWNLOADS,  // download history (/eapi/user/book/downloaded)
+    TASK_DL_LINK,
+    TASK_DOWNLOAD,
+    TASK_PROFILE  // dormant: menu links My downloads instead (user request)
+  };
 
   Phase phase = PHASE_MAIN;
   Task workTask = TASK_NONE;  // task queued (or running) in PHASE_WORK/PHASE_DOWNLOAD
@@ -92,10 +101,11 @@ class ZLibraryActivity final : public Activity {
   int menuSel = 0;
   std::string lastQuery;  // persisted for one-tap repeat
 
-  // List state (search results or favorites)
+  // List state (search results, favorites, or download history)
   std::string pendingQuery;  // query awaiting login + search
   std::vector<Book> books;
   bool resultsAreFavorites = false;
+  bool resultsAreDownloads = false;
   int pageIndex = 1;
   int selection = 0;     // row index in the results list
   int scrollOffset = 0;  // first visible row
@@ -142,6 +152,8 @@ class ZLibraryActivity final : public Activity {
   int searchPage(int page);
   // Favorites (/eapi/user/book/saved) - same list + download path as search.
   int fetchSavedBooks(int page);
+  // Download history (/eapi/user/book/downloaded).
+  int fetchDownloadedBooks(int page);
   // PROFILE_OK / PROFILE_RELOGIN / PROFILE_FAIL.
   int fetchProfile();
   // Shared response parsing for search + favorites; fills books + paging.

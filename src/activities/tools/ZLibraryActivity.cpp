@@ -531,6 +531,24 @@ int ZLibraryActivity::fetchSavedBooks(int page) {
   return parseBooksResponse(status, out);
 }
 
+// Download history: books already downloaded through the account. Same shape
+// and path as favorites - useful to spot duplicates before downloading again.
+int ZLibraryActivity::fetchDownloadedBooks(int page) {
+  char url[256];
+  snprintf(url, sizeof(url), "%s/eapi/user/book/downloaded?page=%d&limit=%d", baseUrl.c_str(), page,
+           RESULTS_PER_PAGE);
+  const std::vector<std::pair<std::string, std::string>> headers = {
+      {"Accept", "application/json"},
+      {"User-Agent", "CrossPoint-ZLibrary/0.1"},
+      {"Cookie", "remix_userid=" + sessionUserId + "; remix_userkey=" + sessionUserKey},
+      {"remix-userid", sessionUserId},
+      {"remix-userkey", sessionUserKey},
+  };
+  String out;
+  const int status = apiCall("GET", url, "", headers, out, nullptr);
+  return parseBooksResponse(status, out);
+}
+
 // Shared parsing for search + favorites responses: auth failures map to
 // RELOGIN (one retry via a fresh login), everything else fills the book list.
 int ZLibraryActivity::parseBooksResponse(int status, const String& out) {
@@ -806,6 +824,7 @@ bool ZLibraryActivity::runTask() {
       const int result = searchPage(pageIndex);
       if (result == SEARCH_OK) {
         resultsAreFavorites = false;
+        resultsAreDownloads = false;
         phase = PHASE_RESULTS;
         selection = 0;
         scrollOffset = 0;
@@ -824,6 +843,7 @@ bool ZLibraryActivity::runTask() {
       const int result = fetchSavedBooks(pageIndex);
       if (result == SEARCH_OK) {
         resultsAreFavorites = true;
+        resultsAreDownloads = false;
         phase = PHASE_RESULTS;
         selection = 0;
         scrollOffset = 0;
@@ -832,6 +852,25 @@ bool ZLibraryActivity::runTask() {
       if (result == SEARCH_RELOGIN && !loginRetried) {
         loginRetried = true;
         followUpTask = TASK_FAVORITES;
+        clearSession();
+        beginWork(TASK_LOGIN);
+        return true;
+      }
+      return false;
+    }
+    case TASK_DOWNLOADS: {
+      const int result = fetchDownloadedBooks(pageIndex);
+      if (result == SEARCH_OK) {
+        resultsAreFavorites = false;
+        resultsAreDownloads = true;
+        phase = PHASE_RESULTS;
+        selection = 0;
+        scrollOffset = 0;
+        return true;
+      }
+      if (result == SEARCH_RELOGIN && !loginRetried) {
+        loginRetried = true;
+        followUpTask = TASK_DOWNLOADS;
         clearSession();
         beginWork(TASK_LOGIN);
         return true;
@@ -941,8 +980,11 @@ void ZLibraryActivity::loop() {
     const bool ok = runTask();
     if (!ok && phase == PHASE_WORK) {
       phase = PHASE_MAIN;
-      requestUpdate();
     }
+    // Always repaint after a task: a success path that only changes the phase
+    // (profile did exactly that) otherwise freezes on the "Loading..." frame,
+    // because beginWork's deferred update flag was already consumed by it.
+    requestUpdate();
     return;
   }
 
@@ -964,7 +1006,7 @@ void ZLibraryActivity::loop() {
       }
       switch (menuSel) {
         case 1: startBooksTask(TASK_FAVORITES); break;
-        case 2: startBooksTask(TASK_PROFILE); break;
+        case 2: startBooksTask(TASK_DOWNLOADS); break;
         case 3: {
           if (lastQuery.empty()) {
             setStatus("No search saved yet", true);
@@ -1025,12 +1067,16 @@ void ZLibraryActivity::openSelected() {
   if (total == 0) return;
   if (hasPrevPage && selection == 0) {
     pageIndex--;
-    startWork(resultsAreFavorites ? TASK_FAVORITES : TASK_SEARCH);
+    startWork(resultsAreFavorites   ? TASK_FAVORITES
+              : resultsAreDownloads ? TASK_DOWNLOADS
+                                    : TASK_SEARCH);
     return;
   }
   if (hasNextPage && selection == total - 1) {
     pageIndex++;
-    startWork(resultsAreFavorites ? TASK_FAVORITES : TASK_SEARCH);
+    startWork(resultsAreFavorites   ? TASK_FAVORITES
+              : resultsAreDownloads ? TASK_DOWNLOADS
+                                    : TASK_SEARCH);
     return;
   }
   const int bookIdx = rowBookIndex(selection);
@@ -1217,6 +1263,7 @@ void ZLibraryActivity::render(RenderLock&&) {
         case TASK_LOGIN: label = "Signing in"; break;
         case TASK_SEARCH: label = "Searching"; break;
         case TASK_FAVORITES: label = "Loading favorites"; break;
+        case TASK_DOWNLOADS: label = "Loading downloads"; break;
         case TASK_DL_LINK: label = "Getting download link"; break;
         case TASK_PROFILE: label = "Loading profile"; break;
         default: break;
@@ -1260,6 +1307,8 @@ void ZLibraryActivity::render(RenderLock&&) {
       char hdr[64];
       if (resultsAreFavorites) {
         snprintf(hdr, sizeof(hdr), "My favorites - Page %d", pageIndex);
+      } else if (resultsAreDownloads) {
+        snprintf(hdr, sizeof(hdr), "My downloads - Page %d", pageIndex);
       } else {
         snprintf(hdr, sizeof(hdr), "Page %d - %d result%s", pageIndex, static_cast<int>(books.size()),
                  books.size() == 1 ? "" : "s");
@@ -1352,7 +1401,7 @@ void ZLibraryActivity::render(RenderLock&&) {
       // Menu: Search / Favorites / Profile / Repeat last search.
       std::string lastLabel = "Repeat last search";
       if (!lastQuery.empty()) lastLabel = "Repeat: " + lastQuery;
-      const char* menuItems[MENU_ITEMS] = {"Search books", "My favorites", "My profile", lastLabel.c_str()};
+      const char* menuItems[MENU_ITEMS] = {"Search books", "My favorites", "My downloads", lastLabel.c_str()};
       const int menuTop = y + 16;
       const int maxTextW = W - 2 * SIDE_MARGIN - 24;
       for (int i = 0; i < MENU_ITEMS; i++) {
