@@ -29,6 +29,9 @@ class AppsHubActivity final : public Activity {
   struct Category {
     const char* name;
     std::vector<AppEntry> entries;
+    // Optional: category opens this activity directly (skips the entry list),
+    // e.g. Offense -> OffenseMenuActivity with its phase grid + disclaimer.
+    std::function<std::unique_ptr<Activity>(GfxRenderer&, MappedInputManager&)> directFactory;
   };
 
   enum Level { LEVEL_CATEGORIES, LEVEL_ENTRIES };

@@ -2,7 +2,7 @@
 
 #include <I18n.h>
 
-#include "GamesListCompat.h"
+#include "util/DrawListCompat.h"
 #include <esp_random.h>
 
 #include <algorithm>
@@ -533,7 +533,7 @@ void MazeActivity::render(RenderLock&&) {
   if (state == SOLVED_MSG) {
     char winBuf[48];
     snprintf(winBuf, sizeof(winBuf), "Solved! %d moves", moveCount);
-    GUI.drawPopup(renderer, winBuf);
+    drawPopupCompat(renderer, winBuf);
     auto labels = mappedInput.mapLabels("Exit", "New Maze", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else if (state == SOLVE_DONE) {

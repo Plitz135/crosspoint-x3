@@ -1,6 +1,6 @@
 #include "CasinoActivity.h"
 
-#include "GamesListCompat.h"
+#include "util/DrawListCompat.h"
 
 #include <GfxRenderer.h>
 #include <HalStorage.h>

@@ -1,3 +1,4 @@
+#include "util/DrawListCompat.h"
 #include "ChessActivity.h"
 
 #include <I18n.h>
@@ -615,7 +616,7 @@ void ChessActivity::render(RenderLock&&) {
   renderer.drawCenteredText(UI_10_FONT_ID, infoY, turnInfo.c_str(), true, EpdFontFamily::BOLD);
 
   if (state == GAME_OVER) {
-    GUI.drawPopup(renderer, gameOverMsg.c_str());
+    drawPopupCompat(renderer, gameOverMsg.c_str());
     const auto labels = mappedInput.mapLabels(tr(STR_EXIT), tr(STR_NEW_GAME), "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else {
