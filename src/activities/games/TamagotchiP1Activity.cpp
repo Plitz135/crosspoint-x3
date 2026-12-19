@@ -14,6 +14,7 @@ extern "C" {
 #include "MappedInputManager.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "tamagotchi_p1_icons.h"
 
 namespace {
 
@@ -520,7 +521,9 @@ void TamagotchiP1Activity::renderPet() {
   const int lw = LCD_W * SCALE;
   const int lh = LCD_H * SCALE;
   const int x0 = (W - lw) / 2;
-  const int y0 = (H - lh) / 2 + 10;
+  // Slightly above center: the icon rows above/below the matrix need room,
+  // and the hint line sits near the bottom edge.
+  const int y0 = (H - lh) / 2 + 2;
 
   // Panel bezel around the pet LCD.
   renderer.drawRect(x0 - 8, y0 - 8, lw + 16, lh + 16, true);
@@ -532,19 +535,28 @@ void TamagotchiP1Activity::renderPet() {
     }
   }
 
-  // Icon strip: the 8 emulated LCD icons as filled/outlined cells. (The
-  // original glass has fixed glyph shapes; v1 shows presence only.)
-  const int iconW = 26;
-  const int gap = 10;
-  const int stripW = 8 * iconW + 7 * gap;
-  int ix = (W - stripW) / 2;
-  const int iy = y0 - 8 - 40;
+  // Original icon layout: four glyphs above and four below the matrix at the
+  // positions of the LCD template (tamagotchi_p1_icons.h). Active icons draw
+  // solid; inactive ones draw as a checkerboard, which reads as light grey
+  // on the e-ink panel and keeps the layout visible.
   for (int i = 0; i < 8; i++) {
-    renderer.drawRect(ix, iy, iconW, iconW, true);
-    if (gLcdIcons & (1u << i)) {
-      renderer.fillRect(ix + 5, iy + 5, iconW - 10, iconW - 10, true);
+    const P1Icon& ic = P1_ICONS[i];
+    const int per = (ic.w + 7) / 8;
+    const int iconW = ic.gw_x10 * SCALE / 10;
+    const int iconH = ic.gh_x10 * SCALE / 10;
+    const int cw = (iconW * 2 + ic.w) / (ic.w * 2);
+    const int chh = (iconH * 2 + ic.h) / (ic.h * 2);
+    const int ix = x0 + ic.col_x10 * SCALE / 10 - iconW / 2;
+    const int iy = y0 + ic.row_x10 * SCALE / 10 - iconH / 2;
+    const bool on = (gLcdIcons & (1u << i)) != 0;
+    for (int by = 0; by < ic.h; by++) {
+      const int yy = iy + by * iconH / ic.h;
+      for (int bx = 0; bx < ic.w; bx++) {
+        if (!(ic.bmp[by * per + bx / 8] & (0x80 >> (bx % 8)))) continue;
+        if (!on && ((bx + by) & 1)) continue;
+        renderer.fillRect(ix + bx * iconW / ic.w, yy, cw, chh, true);
+      }
     }
-    ix += iconW + gap;
   }
 }
 
