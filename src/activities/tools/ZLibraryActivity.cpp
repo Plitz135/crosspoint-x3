@@ -128,6 +128,22 @@ void logResponse(const std::string& url, int status, const String& out) {
           out.c_str());
 }
 
+// Field extraction WITHOUT composite is<>() checks: on JsonVariantConst copies
+// (and pair-iteration values), is<JsonArray>/is<JsonObject> return false for
+// EVERY value in this ArduinoJson build - host-verified with 7.4.2 and visible
+// on-device as "Unexpected response" for responses that clearly contain books.
+// Scalar is<>() and the operator| conversions stay correct (WeatherActivity
+// pattern), so fields route through this helper and containers through
+// as<T>() + isNull() instead.
+std::string fieldAsString(JsonVariantConst v) {
+  if (v.isNull()) return "";
+  const char* s = v | "";
+  if (s && *s) return s;
+  const long long n = v | -1;
+  if (n != -1) return std::to_string(n);
+  return "";
+}
+
 }  // namespace
 
 ZLibraryActivity::ZLibraryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
@@ -392,28 +408,30 @@ int ZLibraryActivity::apiCall(const std::string& method, const std::string& url,
 // (EAPI) or in Set-Cookie headers (RPC login).
 bool ZLibraryActivity::extractSession(
     JsonDocument& doc, const std::vector<std::pair<std::string, std::string>>& respHeaders) {
-  JsonVariantConst user;
-  if (doc["user"].is<JsonObject>()) {
-    user = doc["user"];
-  } else if (doc["response"].is<JsonObject>()) {
-    // No ternary here: the branches are distinct MemberProxy types, not
-    // variants - assign through if/else instead.
-    if (doc["response"]["user"].is<JsonObject>()) {
-      user = doc["response"]["user"];
+  // Container detection via isNull()/as() - is<JsonObject>() is unreliable on
+  // const variants in this build (see fieldAsString).
+  JsonVariantConst user = doc["user"];
+  if (user.isNull()) {
+    JsonVariantConst resp = doc["response"];
+    if (!resp.isNull()) {
+      user = resp["user"];
+      if (user.isNull()) user = resp;
     } else {
-      user = doc["response"];
+      JsonVariantConst data = doc["data"];
+      if (!data.isNull()) {
+        user = data["user"];
+        if (user.isNull()) user = data;
+      } else {
+        user = doc;
+      }
     }
-  } else if (doc["data"].is<JsonObject>() && doc["data"]["user"].is<JsonObject>()) {
-    user = doc["data"]["user"];
-  } else {
-    user = doc;
   }
-  std::string userId = pluginhttp::variantToString(user["remix_userid"]);
-  if (userId.empty()) userId = pluginhttp::variantToString(user["id"]);
-  if (userId.empty()) userId = pluginhttp::variantToString(user["user_id"]);
-  std::string userKey = pluginhttp::variantToString(user["remix_userkey"]);
-  if (userKey.empty()) userKey = pluginhttp::variantToString(user["userKey"]);
-  if (userKey.empty()) userKey = pluginhttp::variantToString(user["user_key"]);
+  std::string userId = fieldAsString(user["remix_userid"]);
+  if (userId.empty()) userId = fieldAsString(user["id"]);
+  if (userId.empty()) userId = fieldAsString(user["user_id"]);
+  std::string userKey = fieldAsString(user["remix_userkey"]);
+  if (userKey.empty()) userKey = fieldAsString(user["userKey"]);
+  if (userKey.empty()) userKey = fieldAsString(user["user_key"]);
 
   for (const auto& kv : respHeaders) {
     if (strcasecmp(kv.first.c_str(), "set-cookie") != 0) continue;
@@ -532,15 +550,14 @@ int ZLibraryActivity::parseBooksResponse(int status, const String& out) {
     return SEARCH_FAIL;
   }
   {
-    // Trace the response shape: top-level keys + types (A=array, O=object,
-    // S=scalar). Stack buffer only - no heap churn during parsing.
+    // Trace the response shape: top-level key names only (value type checks
+    // are unreliable on pair values in this build). Stack buffer, no heap.
     char keys[192];
     keys[0] = '\0';
     size_t kl = 0;
     for (JsonPairConst kv : doc.as<JsonObjectConst>()) {
-      if (kl + 28 >= sizeof(keys)) break;
-      const char* type = kv.value().is<JsonArray>() ? "A" : (kv.value().is<JsonObject>() ? "O" : "S");
-      const int n = snprintf(keys + kl, sizeof(keys) - kl, "%s:%s ", kv.key().c_str(), type);
+      if (kl + 40 >= sizeof(keys)) break;
+      const int n = snprintf(keys + kl, sizeof(keys) - kl, "%s ", kv.key().c_str());
       if (n < 0) break;
       kl += static_cast<size_t>(n);
       if (kl >= sizeof(keys)) {
@@ -552,9 +569,12 @@ int ZLibraryActivity::parseBooksResponse(int status, const String& out) {
     LOG_INF("ZLIB", "parse: HTTP %d success=%d keys=[%s]", status, (doc["success"] | -1), keys);
   }
   if ((doc["success"] | 1) == 0) {
-    std::string msg = pluginhttp::variantToString(doc["error"]);
-    if (msg.empty()) msg = pluginhttp::variantToString(doc["message"]);
-    if (msg.empty() && doc["response"].is<JsonObject>()) msg = pluginhttp::variantToString(doc["response"]["message"]);
+    std::string msg = fieldAsString(doc["error"]);
+    if (msg.empty()) msg = fieldAsString(doc["message"]);
+    if (msg.empty()) {
+      JsonVariantConst resp = doc["response"];
+      if (!resp.isNull()) msg = fieldAsString(resp["message"]);
+    }
     if (containsInsensitive(msg, "login") || containsInsensitive(msg, "logged") ||
         containsInsensitive(msg, "auth") || containsInsensitive(msg, "session")) {
       setStatus("Session expired - signing in again");
@@ -563,27 +583,38 @@ int ZLibraryActivity::parseBooksResponse(int status, const String& out) {
     setStatus(msg.empty() ? "Rejected (HTTP " + std::to_string(status) + ")" : msg, true);
     return SEARCH_FAIL;
   }
-  JsonVariantConst arr = doc["books"];
-  if (!arr.is<JsonArray>() && doc["data"].is<JsonObject>()) arr = doc["data"]["books"];
-  if (!arr.is<JsonArray>() && doc["response"].is<JsonObject>()) arr = doc["response"]["books"];
-  if (!arr.is<JsonArray>()) {
+  // Container detection via as<T>() + isNull() - is<JsonArray>() is unreliable
+  // on copied const variants (see fieldAsString above).
+  JsonArrayConst arr = doc["books"].as<JsonArrayConst>();
+  if (arr.isNull()) {
+    JsonVariantConst data = doc["data"];
+    if (!data.isNull()) arr = data["books"].as<JsonArrayConst>();
+  }
+  if (arr.isNull()) {
+    JsonVariantConst resp = doc["response"];
+    if (!resp.isNull()) arr = resp["books"].as<JsonArrayConst>();
+  }
+  if (arr.isNull()) {
+    LOG_INF("ZLIB", "parse: no books array found");
     setStatus("Unexpected response", true);
     return SEARCH_FAIL;
   }
   books.clear();
-  for (JsonVariantConst item : arr.as<JsonArrayConst>()) {
+  for (JsonVariantConst item : arr) {
     // Saved-book entries may wrap the book object ("book": {...}).
     JsonVariantConst src = item;
-    if (item["book"].is<JsonObject>()) src = item["book"];
+    JsonVariantConst wrapped = item["book"];
+    if (!wrapped.isNull()) src = wrapped;
     Book book;
-    book.id = pluginhttp::variantToString(src["id"]);
-    book.hash = pluginhttp::variantToString(src["hash"]);
-    book.title = pluginhttp::variantToString(src["title"]);
-    book.author = pluginhttp::variantToString(src["author"]);
-    book.sizeText = pluginhttp::variantToString(src["filesizeString"]);
+    book.id = fieldAsString(src["id"]);
+    book.hash = fieldAsString(src["hash"]);
+    book.title = fieldAsString(src["title"]);
+    book.author = fieldAsString(src["author"]);
+    book.sizeText = fieldAsString(src["filesizeString"]);
     if (book.id.empty() || book.hash.empty() || book.title.empty()) continue;
     books.push_back(std::move(book));
   }
+  LOG_INF("ZLIB", "parse: %u book(s) parsed", static_cast<unsigned>(books.size()));
   if (books.empty()) {
     setStatus("Nothing here yet");
     return SEARCH_OK;
@@ -620,14 +651,22 @@ int ZLibraryActivity::fetchProfile() {
     setStatus("Profile failed - bad response", true);
     return PROFILE_FAIL;
   }
-  JsonVariantConst user;
-  if (doc["user"].is<JsonObject>()) user = doc["user"];
-  else if (doc["data"].is<JsonObject>() && doc["data"]["user"].is<JsonObject>()) user = doc["data"]["user"];
-  else if (doc["data"].is<JsonObject>()) user = doc["data"];
-  else user = doc;
-  profileName = pluginhttp::variantToString(user["name"]);
-  if (profileName.empty()) profileName = pluginhttp::variantToString(user["username"]);
-  profileEmail = pluginhttp::variantToString(user["email"]);
+  // isNull()/as() container detection (is<JsonObject>() unreliable here).
+  JsonVariantConst user = doc["user"];
+  if (user.isNull()) {
+    JsonVariantConst data = doc["data"];
+    if (!data.isNull()) {
+      user = data["user"];
+      if (user.isNull()) user = data;
+    } else {
+      user = doc;
+    }
+  }
+  profileName = fieldAsString(user["name"]);
+  if (profileName.empty()) profileName = fieldAsString(user["username"]);
+  profileEmail = fieldAsString(user["email"]);
+  LOG_INF("ZLIB", "profile: nameLen=%u emailLen=%u", static_cast<unsigned>(profileName.length()),
+          static_cast<unsigned>(profileEmail.length()));
   if (profileEmail.empty()) profileEmail = email;
   if (profileName.empty() && profileEmail.empty()) {
     setStatus("No profile data returned", true);
@@ -667,14 +706,17 @@ bool ZLibraryActivity::fetchDownloadLink(const Book& book) {
     setStatus("Download link failed - bad response", true);
     return false;
   }
+  // as<JsonObjectConst>()/isNull() container detection (is<>() unreliable here).
   std::string link;
-  if (doc["file"].is<JsonObject>()) link = pluginhttp::variantToString(doc["file"]["downloadLink"]);
-  if (link.empty()) link = pluginhttp::variantToString(doc["downloadLink"]);
-  if (link.empty()) link = pluginhttp::variantToString(doc["url"]);
-  if (link.empty()) link = pluginhttp::variantToString(doc["link"]);
+  JsonObjectConst file = doc["file"].as<JsonObjectConst>();
+  if (!file.isNull()) link = fieldAsString(file["downloadLink"]);
+  if (link.empty()) link = fieldAsString(doc["downloadLink"]);
+  if (link.empty()) link = fieldAsString(doc["url"]);
+  if (link.empty()) link = fieldAsString(doc["link"]);
   if (link.empty()) {
-    std::string msg = pluginhttp::variantToString(doc["error"]);
-    if (msg.empty()) msg = pluginhttp::variantToString(doc["message"]);
+    std::string msg = fieldAsString(doc["error"]);
+    if (msg.empty()) msg = fieldAsString(doc["message"]);
+    LOG_INF("ZLIB", "dllink: no link in response (HTTP %d)", status);
     setStatus(msg.empty() ? "Service returned no download link" : msg, true);
     return false;
   }
