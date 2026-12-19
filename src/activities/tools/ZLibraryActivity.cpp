@@ -142,6 +142,7 @@ void ZLibraryActivity::onEnter() {
   workTask = TASK_NONE;
   followUpTask = TASK_NONE;
   wifiResumeTask = TASK_NONE;
+  wifiConnecting = false;
   books.clear();
   resultsAreFavorites = false;
   menuSel = 0;
@@ -152,6 +153,10 @@ void ZLibraryActivity::onEnter() {
   statusMsg.clear();
   statusIsError = false;
   requestUpdate();
+  // Auto-connect WiFi at launch: requests fired right after a fresh
+  // association tend to fail (DNS/TLS not settled), so the radio gets the
+  // whole time the user spends reading the menu. Menu stays interactive.
+  startWifiAutoConnect(TASK_NONE);
   if (!haveCredentials) {
     setStatus("No account configured");
     promptCredentials();
@@ -166,7 +171,7 @@ void ZLibraryActivity::onExit() {
 }
 
 bool ZLibraryActivity::preventAutoSleep() {
-  return phase == PHASE_DOWNLOAD || phase == PHASE_WIFI;
+  return phase == PHASE_DOWNLOAD || phase == PHASE_WIFI || wifiConnecting;
 }
 
 // --- credentials & session persistence -------------------------------------
@@ -279,23 +284,34 @@ void ZLibraryActivity::setStatus(const std::string& msg, bool isError) {
 
 // --- task scheduling (WiFi-gated, one blocking request per loop pass) ------
 
-void ZLibraryActivity::startWork(Task task) {
-  if (WiFi.status() != WL_CONNECTED) {
-    // Radio down: auto-connect first; fetching while the WiFi stack is not up
-    // panics the HTTP client (WeatherActivity crash-safety pattern).
+// Background WiFi auto-connect. resumeTask == TASK_NONE: connect-only (launch
+// time, menu stays usable); otherwise the task starts once associated and
+// PHASE_WIFI shows the waiting screen. Already-connecting runs are reused.
+void ZLibraryActivity::startWifiAutoConnect(Task resumeTask) {
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (!wifiConnecting) {
     if (!SavedWiFi::startConnect()) {
       setStatus("No saved WiFi - connect in Settings", true);
-      phase = PHASE_MAIN;
       requestUpdate();
       return;
     }
-    wifiResumeTask = task;
-    connectDeadlineMs = millis() + 20000;
-    phase = PHASE_WIFI;
-    requestUpdate();
+    wifiConnecting = true;
+    wifiDeadlineMs = millis() + 25000;
+    if (resumeTask == TASK_NONE) setStatus("Connecting to WiFi...");
+  }
+  wifiResumeTask = resumeTask;
+  if (resumeTask != TASK_NONE) phase = PHASE_WIFI;
+  requestUpdate();
+}
+
+void ZLibraryActivity::startWork(Task task) {
+  if (WiFi.status() == WL_CONNECTED) {
+    beginWork(task);
     return;
   }
-  beginWork(task);
+  // Radio down or still connecting: fetch now would fail (WeatherActivity
+  // crash-safety pattern) - connect first, then run the task.
+  startWifiAutoConnect(task);
 }
 
 void ZLibraryActivity::beginWork(Task task) {
@@ -498,7 +514,8 @@ int ZLibraryActivity::fetchSavedBooks(int page) {
 // RELOGIN (one retry via a fresh login), everything else fills the book list.
 int ZLibraryActivity::parseBooksResponse(int status, const String& out) {
   if (status < 0) {
-    setStatus("Request failed - check WiFi", true);
+    // -1 = transport failure, truncation or OOM (see PluginHttp.h).
+    setStatus(WiFi.status() == WL_CONNECTED ? "Request failed - WiFi/TLS/memory" : "WiFi lost - try again", true);
     return SEARCH_FAIL;
   }
   if (status == 401 || status == 403) {
@@ -584,7 +601,7 @@ int ZLibraryActivity::fetchProfile() {
   String out;
   const int status = apiCall("GET", baseUrl + "/eapi/user/profile", "", headers, out, nullptr);
   if (status < 0) {
-    setStatus("Profile failed - check WiFi", true);
+    setStatus(WiFi.status() == WL_CONNECTED ? "Profile failed - WiFi/TLS/memory" : "WiFi lost - try again", true);
     return PROFILE_FAIL;
   }
   if (status == 401 || status == 403) {
@@ -821,18 +838,40 @@ void ZLibraryActivity::loop() {
   buttonNavigator.onNextPress([this] { moveSelection(+1); });
   buttonNavigator.onPreviousPress([this] { moveSelection(-1); });
 
-  if (phase == PHASE_WIFI) {
+  // Global WiFi watcher: resolves the auto-connect in ANY phase (a launch-time
+  // connect keeps the menu interactive; a task-triggered one resumes the task).
+  if (wifiConnecting) {
     if (WiFi.status() == WL_CONNECTED) {
-      beginWork(wifiResumeTask);
+      wifiConnecting = false;
+      if (wifiResumeTask != TASK_NONE) {
+        const Task resume = wifiResumeTask;
+        wifiResumeTask = TASK_NONE;
+        beginWork(resume);
+        return;
+      }
+      setStatus("WiFi connected");
+      requestUpdate();
+    } else if (millis() >= wifiDeadlineMs) {
+      wifiConnecting = false;
+      if (phase == PHASE_WIFI) {
+        phase = PHASE_MAIN;
+        wifiResumeTask = TASK_NONE;
+      }
+      setStatus("WiFi connect failed - check Settings > Network", true);
+      requestUpdate();
       return;
     }
-    if (millis() >= connectDeadlineMs) {
+  }
+
+  if (phase == PHASE_WIFI) {
+    // Pure wait state; the watcher above fires the resume task or errors out.
+    if (!wifiConnecting && wifiResumeTask == TASK_NONE) {
       phase = PHASE_MAIN;
-      setStatus("WiFi connect failed", true);
       requestUpdate();
       return;
     }
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      wifiResumeTask = TASK_NONE;
       phase = PHASE_MAIN;
       requestUpdate();
     }

@@ -67,7 +67,10 @@ class ZLibraryActivity final : public Activity {
   bool workQueued = false;    // run workTask on the next loop pass
   Task followUpTask = TASK_NONE;  // task to run after a successful login
   Task wifiResumeTask = TASK_NONE;
-  unsigned long connectDeadlineMs = 0;
+  // WiFi auto-connect: started at app launch (menu stays interactive) and/or
+  // by startWork; the loop() watcher resolves it into a resume task or error.
+  bool wifiConnecting = false;
+  unsigned long wifiDeadlineMs = 0;
   bool loginRetried = false;  // one re-login per search round
 
   // One TLS session reused across login/search/link requests (repeated
@@ -125,6 +128,7 @@ class ZLibraryActivity final : public Activity {
   void loadLastQuery();
   void saveLastQuery();
   void setStatus(const std::string& msg, bool isError = false);
+  void startWifiAutoConnect(Task resumeTask);
   void startWork(Task task);
   void beginWork(Task task);
   bool runTask();
