@@ -1,6 +1,7 @@
 #include "AppsHubActivity.h"
 
 #include <GfxRenderer.h>
+#include <I18n.h>
 #include <cstdio>
 
 #include "MappedInputManager.h"
@@ -12,14 +13,20 @@
 #include "activities/games/SnakeActivity.h"
 #include "activities/games/TamagotchiActivity.h"
 #include "activities/games/TetrisActivity.h"
+#include "activities/security/ApClonerActivity.h"
 #include "activities/security/ApHistoryLoggerActivity.h"
+#include "activities/security/CaptivePortalActivity.h"
+#include "activities/security/CredentialViewerActivity.h"
 #include "activities/security/CrowdDensityActivity.h"
 #include "activities/security/DeauthDetectorActivity.h"
 #include "activities/security/DeviceFingerprinterActivity.h"
+#include "activities/security/FireActivity.h"
 #include "activities/security/GhostActivity.h"
+#include "activities/security/HostScannerActivity.h"
+#include "activities/security/HuntActivity.h"
+#include "activities/security/LootActivity.h"
 #include "activities/security/NetworkChangeActivity.h"
 #include "activities/security/NetworkMonitorActivity.h"
-#include "activities/security/OffenseMenuActivity.h"
 #include "activities/security/PacketMonitorActivity.h"
 #include "activities/security/PerimeterWatchActivity.h"
 #include "activities/security/ProbeSnifferActivity.h"
@@ -31,21 +38,53 @@
 #include "activities/security/VendorOuiActivity.h"
 #include "activities/security/WardrivingActivity.h"
 #include "activities/security/WifiHeatMapActivity.h"
+#include "activities/security/WifiScannerActivity.h"
+#include "activities/security/WifiTestActivity.h"
 #include "activities/tools/CountdownActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/RadioManager.h"
 
 namespace {
 constexpr int ROW_H = 58;
 constexpr int SIDE_MARGIN = 20;
+
+// Greedy word wrap, each line centered — the disclaimer is one long sentence
+// that would clip on the X3's 528px-wide panel.
+void drawWrappedCentered(const GfxRenderer& renderer, int fontId, int& y, const char* text, int lineWidth) {
+  std::string line;
+  const char* wordStart = text;
+  for (const char* p = text;; p++) {
+    if (*p == ' ' || *p == '\0') {
+      if (p != wordStart) {
+        std::string curWord(wordStart, p);
+        if (line.empty()) {
+          line = curWord;
+        } else if (renderer.getTextWidth(fontId, (line + " " + curWord).c_str()) <= lineWidth) {
+          line += " " + curWord;
+        } else {
+          renderer.drawCenteredText(fontId, y, line.c_str(), true);
+          y += renderer.getLineHeight(fontId) + 6;
+          line = curWord;
+        }
+      }
+      if (*p == '\0') break;
+      wordStart = p + 1;
+    }
+  }
+  if (!line.empty()) {
+    renderer.drawCenteredText(fontId, y, line.c_str(), true);
+  }
+}
 }  // namespace
 
 void AppsHubActivity::onEnter() {
   Activity::onEnter();
   if (categories.empty()) buildCategories();
-  level = LEVEL_CATEGORIES;
+  level = CATEGORIES;
   selCategory = 0;
   selEntry = 0;
+  selSub = 0;
   requestUpdate();
 }
 
@@ -53,6 +92,7 @@ void AppsHubActivity::onExit() { Activity::onExit(); }
 
 void AppsHubActivity::buildCategories() {
   categories.clear();
+
   Category games{"Games", {}};
   games.entries = {
       {"Tamagotchi", "Virtual pet: feed, play, clean",
@@ -72,14 +112,17 @@ void AppsHubActivity::buildCategories() {
       {"Tetris", "Block stacking",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<TetrisActivity>(r, m); }},
   };
+
   Category tools{"Tools", {}};
   tools.entries = {
       {"Countdown", "Big countdown timer",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<CountdownActivity>(r, m); }},
-      // Wake-on-LAN und Wetter folgen (Phase 3c).
+      // Wake-on-LAN und Wetter folgen (Phase 3c) - ebenfalls in Tools.
   };
-  Category recon{"Recon", {}};
-  recon.entries = {
+
+  // --- Tools > Recon (passive) ---
+  AppEntry recon{"Recon", "Passive scanning & monitoring", nullptr, {}, false};
+  recon.subEntries = {
       {"Probe Sniffer", "Capture WiFi probe requests",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<ProbeSnifferActivity>(r, m); }},
       {"Packet Monitor", "Monitor WiFi frames with PCAP recording",
@@ -105,11 +148,51 @@ void AppsHubActivity::buildCategories() {
       {"Deauth Detector", "Monitor for deauth frame spikes",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<DeauthDetectorActivity>(r, m); }},
   };
-  Category offense{"Offense", {}};
-  offense.directFactory =
-      [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<OffenseMenuActivity>(r, m); };
-  Category defense{"Defense", {}};
-  defense.entries = {
+
+  // --- Tools > Offense (active, disclaimer-gated, flat list) ---
+  AppEntry offense{"Offense", "Active testing - authorized use only", nullptr, {}, true};
+  offense.subEntries = {
+      {"WiFi Scan", "Discover APs + clients",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<WifiScannerActivity>(r, m); }},
+      {"Saved Targets", "Browse cached target database",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<HuntActivity>(r, m); }},
+      {"Target Profiler", "Select + analyze a target",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<HuntActivity>(r, m); }},
+      {"Client Enum", "Devices connected to target AP",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<HuntActivity>(r, m); }},
+      {"Host Scanner", "Find devices on local network",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<HostScannerActivity>(r, m); }},
+      {"Vuln Assessment", "Check encryption + WPS settings",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<HuntActivity>(r, m); }},
+      {"Signal Locator", "Estimate AP position from RSSI",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<SignalTriangulationActivity>(r, m); }},
+      {"Deauther", "Targeted disassociation testing",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<WifiTestActivity>(r, m); }},
+      {"Captive Portal", "Network portal for testing",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<CaptivePortalActivity>(r, m); }},
+      {"Beacon Flood", "Broadcast 30 random SSIDs",
+       [](GfxRenderer& r, MappedInputManager& m) -> std::unique_ptr<Activity> {
+         auto f = std::make_unique<FireActivity>(r, m);
+         f->setAttack(5);  // ATK_BEACON_FLOOD — universal, no target needed
+         return f;
+       }},
+      {"SSID Clone", "Clone a WiFi AP (open, same channel)",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<ApClonerActivity>(r, m); }},
+      {"Captured Data", "Handshakes, creds, PCAPs",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<LootActivity>(r, m); }},
+      {"Credential Viewer", "View portal captured credentials",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<CredentialViewerActivity>(r, m); }},
+      {"Probe Log", "Capture WiFi probe requests",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<ProbeSnifferActivity>(r, m); }},
+      {"Scan History", "Browse previously found targets",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<HuntActivity>(r, m); }},
+      {"Wipe Captures", "Delete all captured data",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<QuickWipeActivity>(r, m); }},
+  };
+
+  // --- Tools > Defense ---
+  AppEntry defense{"Defense", "Protection & privacy tools", nullptr, {}, false};
+  defense.subEntries = {
       {"Ghost Mode", "MAC rotate + RF kill + state cleanup",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<GhostActivity>(r, m); }},
       {"Network Monitor", "Detect rogue APs and suspicious frames",
@@ -123,11 +206,146 @@ void AppsHubActivity::buildCategories() {
       {"SD Encryption", "Encrypt captured data on SD with PIN",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<SdEncryptionActivity>(r, m); }},
   };
+
+  tools.entries.push_back(recon);
+  tools.entries.push_back(offense);
+  tools.entries.push_back(defense);
+
   categories.push_back(std::move(games));
   categories.push_back(std::move(tools));
-  categories.push_back(std::move(recon));
-  categories.push_back(std::move(offense));
-  categories.push_back(std::move(defense));
+}
+
+const std::vector<AppsHubActivity::AppEntry>* AppsHubActivity::currentEntries() const {
+  if (level != ENTRIES || selCategory < 0 || selCategory >= (int)categories.size()) return nullptr;
+  return &categories[selCategory].entries;
+}
+
+const std::vector<AppsHubActivity::AppEntry>* AppsHubActivity::currentSubEntries() const {
+  const auto* entries = currentEntries();
+  if (level != SUBENTRIES || !entries || selEntry < 0 || selEntry >= (int)entries->size()) return nullptr;
+  return &(*entries)[selEntry].subEntries;
+}
+
+int AppsHubActivity::currentTotal() const {
+  switch (level) {
+    case CATEGORIES:
+      return (int)categories.size();
+    case ENTRIES: {
+      const auto* e = currentEntries();
+      return e ? (int)e->size() : 0;
+    }
+    case SUBENTRIES: {
+      const auto* s = currentSubEntries();
+      return s ? (int)s->size() : 0;
+    }
+    default:
+      return 0;
+  }
+}
+
+int AppsHubActivity::countLeaves(const std::vector<AppEntry>& entries) {
+  int total = 0;
+  for (const auto& e : entries) {
+    if (e.subEntries.empty()) {
+      total += e.factory ? 1 : 0;
+    } else {
+      total += countLeaves(e.subEntries);
+    }
+  }
+  return total;
+}
+
+void AppsHubActivity::moveSelection(int delta) {
+  const int total = currentTotal();
+  if (total <= 0) return;
+  if (level == CATEGORIES) {
+    selCategory = (delta > 0) ? ButtonNavigator::nextIndex(selCategory, total)
+                              : ButtonNavigator::previousIndex(selCategory, total);
+  } else if (level == ENTRIES) {
+    selEntry = (delta > 0) ? ButtonNavigator::nextIndex(selEntry, total)
+                           : ButtonNavigator::previousIndex(selEntry, total);
+  } else if (level == SUBENTRIES) {
+    selSub = (delta > 0) ? ButtonNavigator::nextIndex(selSub, total)
+                         : ButtonNavigator::previousIndex(selSub, total);
+  }
+  requestUpdate();
+}
+
+void AppsHubActivity::activateSelection() {
+  if (level == CATEGORIES) {
+    level = ENTRIES;
+    selEntry = 0;
+    requestUpdate();
+    return;
+  }
+  if (level == ENTRIES) {
+    const auto* entries = currentEntries();
+    if (!entries || selEntry < 0 || selEntry >= (int)entries->size()) return;
+    const AppEntry& e = (*entries)[selEntry];
+    if (!e.subEntries.empty()) {
+      if (e.needsDisclaimer && !RADIO.isDisclaimerAcknowledged()) {
+        level = DISCLAIMER;
+        requestUpdate();
+        return;
+      }
+      level = SUBENTRIES;
+      selSub = 0;
+      requestUpdate();
+      return;
+    }
+    if (e.factory) startActivityForResult(e.factory(renderer, mappedInput), resultHandler);
+    return;
+  }
+  if (level == SUBENTRIES) {
+    const auto* subs = currentSubEntries();
+    if (!subs || selSub < 0 || selSub >= (int)subs->size()) return;
+    const AppEntry& s = (*subs)[selSub];
+    if (s.factory) startActivityForResult(s.factory(renderer, mappedInput), resultHandler);
+  }
+}
+
+void AppsHubActivity::backUp() {
+  if (level == SUBENTRIES) {
+    level = ENTRIES;
+    selSub = 0;
+    requestUpdate();
+  } else if (level == ENTRIES) {
+    level = CATEGORIES;
+    selEntry = 0;
+    requestUpdate();
+  } else {
+    finish();
+  }
+}
+
+void AppsHubActivity::loop() {
+  if (level == DISCLAIMER) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      RADIO.setDisclaimerAcknowledged();
+      level = SUBENTRIES;
+      selSub = 0;
+      requestUpdate();
+      return;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      level = ENTRIES;
+      requestUpdate();
+    }
+    return;
+  }
+
+  // Logical navigation (orientation-resolved by MappedInputManager), exactly
+  // like the native UiListActivity lists.
+  buttonNavigator.onNextPress([this] { moveSelection(+1); });
+  buttonNavigator.onPreviousPress([this] { moveSelection(-1); });
+
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    backUp();
+    return;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    activateSelection();
+  }
 }
 
 int AppsHubActivity::visibleRows() const {
@@ -139,98 +357,49 @@ int AppsHubActivity::visibleRows() const {
   return rows < 1 ? 1 : rows;
 }
 
-void AppsHubActivity::moveSelection(int delta) {
-  const int total = (level == LEVEL_CATEGORIES)
-                        ? (int)categories.size()
-                        : (int)categories[selCategory].entries.size();
-  if (total <= 0) return;
-  int& sel = (level == LEVEL_CATEGORIES) ? selCategory : selEntry;
-  sel = (sel + delta + total) % total;
-  requestUpdate();
-}
-
-void AppsHubActivity::openCategory(int index) {
-  if (index < 0 || index >= (int)categories.size()) return;
-  selCategory = index;
-  selEntry = 0;
-  level = LEVEL_ENTRIES;
-  requestUpdate();
-}
-
-void AppsHubActivity::backUp() {
-  if (level == LEVEL_ENTRIES) {
-    level = LEVEL_CATEGORIES;
-    selEntry = 0;
-    requestUpdate();
-  } else {
-    finish();
-  }
-}
-
-void AppsHubActivity::activateSelection() {
-  if (level == LEVEL_CATEGORIES) {
-    if (categories[selCategory].directFactory) {
-      startActivityForResult(categories[selCategory].directFactory(renderer, mappedInput), resultHandler);
-      return;
-    }
-    openCategory(selCategory);
-    return;
-  }
-  auto& entries = categories[selCategory].entries;
-  if (selEntry < 0 || selEntry >= (int)entries.size()) return;
-  startActivityForResult(entries[selEntry].factory(renderer, mappedInput), resultHandler);
-}
-
-void AppsHubActivity::loop() {
-  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
-    backUp();
-    return;
-  }
-  if (mappedInput.wasPressed(MappedInputManager::Button::Up)) {
-    moveSelection(-1);
-    return;
-  }
-  if (mappedInput.wasPressed(MappedInputManager::Button::Down)) {
-    moveSelection(+1);
-    return;
-  }
-  if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
-    activateSelection();
-  }
-}
-
 void AppsHubActivity::render(RenderLock&&) {
   renderer.clearScreen();
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int W = renderer.getScreenWidth();
   const int H = renderer.getScreenHeight();
 
-  const char* title = (level == LEVEL_CATEGORIES) ? "Tools & Games" : categories[selCategory].name;
+  const char* title = "Tools & Games";
+  if (level == ENTRIES || level == SUBENTRIES) {
+    title = categories[selCategory].name;
+  } else if (level == DISCLAIMER) {
+    title = categories[selCategory].entries[selEntry].name;
+  }
+
   const int titleY = metrics.topPadding + 6;
   renderer.drawCenteredText(UI_12_FONT_ID, titleY, title, true, EpdFontFamily::BOLD);
   renderer.fillRect(SIDE_MARGIN, titleY + 26, W - 2 * SIDE_MARGIN, 2, true);
 
-  const int total = (level == LEVEL_CATEGORIES)
-                        ? (int)categories.size()
-                        : (int)categories[selCategory].entries.size();
-  const int sel = (level == LEVEL_CATEGORIES) ? selCategory : selEntry;
+  if (level == DISCLAIMER) {
+    int y = H / 2 - 60;
+    drawWrappedCentered(renderer, UI_10_FONT_ID, y, tr(STR_DISCLAIMER), W - 2 * SIDE_MARGIN - 20);
+    renderer.drawCenteredText(SMALL_FONT_ID, H - metrics.topPadding - metrics.buttonHintsHeight - 22,
+                              "OK: accept  -  Back: abort", true);
+    renderer.displayBuffer();
+    return;
+  }
+
+  const int total = currentTotal();
+  const int sel = (level == CATEGORIES) ? selCategory : (level == ENTRIES) ? selEntry : selSub;
   const int rows = visibleRows();
   int first = sel - rows / 2;
   if (first < 0) first = 0;
   if (first > total - rows) first = total - rows;
   if (first < 0) first = 0;
 
-  drawListPage(first, total, title);
+  drawListPage(first, total);
 
-  const char* hint = (level == LEVEL_CATEGORIES)
-                         ? "Up/Down pick - OK open - Back exit"
-                         : "Up/Down pick - OK start - Back back";
+  const char* hint = (level == CATEGORIES) ? "OK open - Back exit" : "OK open - Back back";
   renderer.drawCenteredText(SMALL_FONT_ID, H - metrics.topPadding - metrics.buttonHintsHeight - 22, hint, true);
 
   renderer.displayBuffer();
 }
 
-void AppsHubActivity::drawListPage(int firstRow, int total, const char* /*title*/) const {
+void AppsHubActivity::drawListPage(int firstRow, int total) const {
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int W = renderer.getScreenWidth();
   const int topY = metrics.topPadding + 44;
@@ -239,26 +408,36 @@ void AppsHubActivity::drawListPage(int firstRow, int total, const char* /*title*
   for (int i = 0; i < rows && firstRow + i < total; i++) {
     const int idx = firstRow + i;
     const int y = topY + i * ROW_H;
-    const bool sel = (level == LEVEL_CATEGORIES) ? (idx == selCategory) : (idx == selEntry);
+    const bool sel = (level == CATEGORIES) ? (idx == selCategory)
+                                          : (level == ENTRIES) ? (idx == selEntry) : (idx == selSub);
 
     if (sel) renderer.fillRect(SIDE_MARGIN, y, W - 2 * SIDE_MARGIN, ROW_H - 8, true);
 
-    if (level == LEVEL_CATEGORIES) {
-      const char* nm = categories[idx].name;
-      char cnt[32] = "";
-      if (!categories[idx].directFactory) {
-        snprintf(cnt, sizeof(cnt), "%d apps", (int)categories[idx].entries.size());
-      }
-      const int tw = renderer.getTextWidth(UI_12_FONT_ID, nm, EpdFontFamily::BOLD);
-      renderer.drawText(UI_12_FONT_ID, (W - tw) / 2, y + 8, nm, !sel, EpdFontFamily::BOLD);
-      const int cw = renderer.getTextWidth(SMALL_FONT_ID, cnt, EpdFontFamily::REGULAR);
-      renderer.drawText(SMALL_FONT_ID, (W - cw) / 2, y + 32, cnt, !sel, EpdFontFamily::REGULAR);
+    const char* name = nullptr;
+    const char* desc = nullptr;
+    if (level == CATEGORIES) {
+      name = categories[idx].name;
+      char cnt[32];
+      snprintf(cnt, sizeof(cnt), "%d apps", countLeaves(categories[idx].entries));
+      desc = cnt;
+    } else if (level == ENTRIES) {
+      const auto* entries = currentEntries();
+      if (!entries || idx >= (int)entries->size()) continue;
+      name = (*entries)[idx].name;
+      desc = (*entries)[idx].desc;
     } else {
-      const auto& e = categories[selCategory].entries[idx];
-      const int tw = renderer.getTextWidth(UI_12_FONT_ID, e.name, EpdFontFamily::BOLD);
-      renderer.drawText(UI_12_FONT_ID, (W - tw) / 2, y + 6, e.name, !sel, EpdFontFamily::BOLD);
-      const int dw = renderer.getTextWidth(SMALL_FONT_ID, e.desc, EpdFontFamily::REGULAR);
-      renderer.drawText(SMALL_FONT_ID, (W - dw) / 2, y + 32, e.desc, !sel, EpdFontFamily::REGULAR);
+      const auto* subs = currentSubEntries();
+      if (!subs || idx >= (int)subs->size()) continue;
+      name = (*subs)[idx].name;
+      desc = (*subs)[idx].desc;
+    }
+    if (!name) continue;
+
+    const int tw = renderer.getTextWidth(UI_12_FONT_ID, name, EpdFontFamily::BOLD);
+    renderer.drawText(UI_12_FONT_ID, (W - tw) / 2, y + 6, name, !sel, EpdFontFamily::BOLD);
+    if (desc && desc[0]) {
+      const int dw = renderer.getTextWidth(SMALL_FONT_ID, desc, EpdFontFamily::REGULAR);
+      renderer.drawText(SMALL_FONT_ID, (W - dw) / 2, y + 32, desc, !sel, EpdFontFamily::REGULAR);
     }
   }
 }
