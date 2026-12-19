@@ -58,6 +58,20 @@ class TamagotchiP1Activity final : public Activity {
   unsigned long lastRenderMs = 0;
   unsigned long startedMs = 0;
 
+  // SD layout config (optional): /.crosspoint/tamagotchi-p1-layout.json and
+  // /.crosspoint/tamagotchi-p1-icons.bin override the baked-in defaults, so
+  // layout/highlight tweaks and icon-art swaps need no firmware reflash.
+  int m_scale = 12;      // screen px per LCD cell
+  int m_highlight = 0;   // 0 checker, 1 invisible-off, 2 faint, 3 inverted box
+  int16_t m_col[8];      // icon centers in grid cells x10
+  int16_t m_row[8];
+  int16_t m_gw[8];       // icon extent in grid cells x10
+  int16_t m_gh[8];
+  int m_bmpW[8];
+  int m_bmpH[8];
+  const uint8_t* m_bmp[8];
+  uint8_t* m_bmpBuf = nullptr;  // owns the loaded .bin bitmaps
+
   // Long-press combos: OK 5s = reset to a fresh egg, Next 3s = time turbo.
   unsigned long holdConfirmSince = 0;
   unsigned long holdNextSince = 0;
@@ -70,6 +84,8 @@ class TamagotchiP1Activity final : public Activity {
   bool loadRom();
   bool loadSave();
   void saveState();
+  void loadLayout();
+  void freeLayout();
   void resetPet();
   void toggleTurbo();
   void setNotice(const std::string& msg);

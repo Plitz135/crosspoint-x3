@@ -20,6 +20,9 @@ namespace {
 
 constexpr int SIDE_MARGIN_X = 20;
 constexpr char ROM_PATH[] = "/.crosspoint/tamagotchi-p1.bin";
+// Optional SD overrides (no reflash needed for layout/icon tweaks):
+constexpr char LAYOUT_PATH[] = "/.crosspoint/tamagotchi-p1-layout.json";
+constexpr char ICONS_PATH[] = "/.crosspoint/tamagotchi-p1-icons.bin";
 constexpr char SAVE_PATH[] = "/.crosspoint/tamagotchi-p1.sav";
 constexpr uint32_t SAVE_MAGIC = 0x54315331u;  // 'T1S1'
 constexpr int LCD_W = 32;
@@ -130,6 +133,7 @@ TamagotchiP1Activity::~TamagotchiP1Activity() {
     free(program);
     program = nullptr;
   }
+  freeLayout();
 }
 
 const char* TamagotchiP1Activity::romPath() { return ROM_PATH; }
@@ -319,6 +323,116 @@ bool TamagotchiP1Activity::loadSave() {
   return true;
 }
 
+// ---- SD layout config -------------------------------------------------------
+
+// Defaults come from the baked-in header; the SD files override:
+//   tamagotchi-p1-layout.json: {"lcdScale":12,"highlight":"checker",
+//     "icons":[{"col":4.5,"row":-4.0,"gw":3.5,"gh":4.1}, ...]}  (order = index)
+//   tamagotchi-p1-icons.bin:   uint16 count, then per icon uint16 w, uint16 h,
+//     then ceil(w/8)*h bytes (MSB-first rows, padded)
+void TamagotchiP1Activity::loadLayout() {
+  m_scale = 12;
+  m_highlight = 0;
+  for (int i = 0; i < 8; i++) {
+    m_col[i] = P1_ICONS[i].col_x10;
+    m_row[i] = P1_ICONS[i].row_x10;
+    m_gw[i] = P1_ICONS[i].gw_x10;
+    m_gh[i] = P1_ICONS[i].gh_x10;
+    m_bmpW[i] = P1_ICONS[i].w;
+    m_bmpH[i] = P1_ICONS[i].h;
+    m_bmp[i] = P1_ICONS[i].bmp;
+  }
+  Storage.mkdir("/.crosspoint");
+
+  if (Storage.exists(LAYOUT_PATH)) {
+    const String json = Storage.readFile(LAYOUT_PATH);
+    JsonDocument doc;
+    if (deserializeJson(doc, json) == DeserializationError::Ok) {
+      m_scale = doc["lcdScale"] | 12;
+      if (m_scale < 6) m_scale = 6;
+      if (m_scale > 24) m_scale = 24;
+      const char* hl = doc["highlight"] | "checker";
+      m_highlight = 0;
+      if (strcmp(hl, "invisible") == 0) m_highlight = 1;
+      else if (strcmp(hl, "faint") == 0) m_highlight = 2;
+      else if (strcmp(hl, "box") == 0) m_highlight = 3;
+      JsonArrayConst arr = doc["icons"].as<JsonArrayConst>();
+      if (!arr.isNull()) {
+        int i = 0;
+        for (JsonVariantConst it : arr) {
+          if (i >= 8) break;
+          const double cols = it["col"] | static_cast<double>(m_col[i]) / 10.0;
+          const double rows = it["row"] | static_cast<double>(m_row[i]) / 10.0;
+          const double gws = it["gw"] | static_cast<double>(m_gw[i]) / 10.0;
+          const double ghs = it["gh"] | static_cast<double>(m_gh[i]) / 10.0;
+          m_col[i] = static_cast<int16_t>(cols * 10.0 + (cols >= 0 ? 0.5 : -0.5));
+          m_row[i] = static_cast<int16_t>(rows * 10.0 + (rows >= 0 ? 0.5 : -0.5));
+          m_gw[i] = static_cast<int16_t>(gws * 10.0 + (gws >= 0 ? 0.5 : -0.5));
+          m_gh[i] = static_cast<int16_t>(ghs * 10.0 + (ghs >= 0 ? 0.5 : -0.5));
+          i++;
+        }
+      }
+    }
+  }
+
+  if (Storage.exists(ICONS_PATH)) {
+    auto file = Storage.open(ICONS_PATH, O_RDONLY);
+    if (file) {
+      uint8_t hdr[2];
+      int n = 0;
+      if (file.read(hdr, 2) == 2) {
+        n = hdr[0] | (hdr[1] << 8);
+        if (n > 8) n = 8;
+      }
+      if (n > 0) {
+        int dims[8][2];
+        int sizes[8];
+        int total = 0;
+        bool ok = true;
+        for (int i = 0; i < n && ok; i++) {
+          uint8_t wh[4];
+          if (file.read(wh, 4) != 4) {
+            ok = false;
+            break;
+          }
+          dims[i][0] = wh[0] | (wh[1] << 8);
+          dims[i][1] = wh[2] | (wh[3] << 8);
+          if (dims[i][0] < 1 || dims[i][0] > 128 || dims[i][1] < 1 || dims[i][1] > 128) {
+            ok = false;
+            break;
+          }
+          sizes[i] = ((dims[i][0] + 7) / 8) * dims[i][1];
+          total += sizes[i];
+        }
+        if (ok && total > 0) {
+          uint8_t* buf = static_cast<uint8_t*>(malloc(static_cast<size_t>(total)));
+          if (buf && file.read(buf, static_cast<size_t>(total)) == static_cast<size_t>(total)) {
+            freeLayout();
+            m_bmpBuf = buf;
+            size_t off = 0;
+            for (int i = 0; i < n; i++) {
+              m_bmpW[i] = dims[i][0];
+              m_bmpH[i] = dims[i][1];
+              m_bmp[i] = buf + off;
+              off += static_cast<size_t>(sizes[i]);
+            }
+          } else {
+            free(buf);
+          }
+        }
+      }
+      file.close();
+    }
+  }
+}
+
+void TamagotchiP1Activity::freeLayout() {
+  if (m_bmpBuf) {
+    free(m_bmpBuf);
+    m_bmpBuf = nullptr;
+  }
+}
+
 // ---- Combos: reset & time turbo --------------------------------------------
 
 // Fresh egg: registers via tamalib_reset(), then zero the emulated RAM and
@@ -384,6 +498,7 @@ void TamagotchiP1Activity::onEnter() {
   comboFiredNext = false;
   noticeMsg.clear();
   noticeUntilMs = 0;
+  loadLayout();
   if (loadRom()) {
     tamalib_register_hal(&gTamaHal);
     // Do NOT branch on the return value: cpu_init()/hw_init() always return
@@ -410,6 +525,7 @@ void TamagotchiP1Activity::onExit() {
     free(program);
     program = nullptr;
   }
+  freeLayout();
   Activity::onExit();
 }
 
@@ -518,8 +634,9 @@ void TamagotchiP1Activity::pollButtons() {
 void TamagotchiP1Activity::renderPet() {
   const int W = renderer.getScreenWidth();
   const int H = renderer.getScreenHeight();
-  const int lw = LCD_W * SCALE;
-  const int lh = LCD_H * SCALE;
+  const int scale = m_scale;
+  const int lw = LCD_W * scale;
+  const int lh = LCD_H * scale;
   const int x0 = (W - lw) / 2;
   // Slightly above center: the icon rows above/below the matrix need room,
   // and the hint line sits near the bottom edge.
@@ -530,31 +647,39 @@ void TamagotchiP1Activity::renderPet() {
   for (int y = 0; y < LCD_H; y++) {
     for (int x = 0; x < LCD_W; x++) {
       if (gLcdRows[y][x >> 3] & (1u << (x & 7))) {
-        renderer.fillRect(x0 + x * SCALE, y0 + y * SCALE, SCALE, SCALE, true);
+        renderer.fillRect(x0 + x * scale, y0 + y * scale, scale, scale, true);
       }
     }
   }
 
-  // Original icon layout: four glyphs above and four below the matrix at the
-  // positions of the LCD template (tamagotchi_p1_icons.h). Active icons draw
-  // solid; inactive ones draw as a checkerboard, which reads as light grey
-  // on the e-ink panel and keeps the layout visible.
+  // Icons at their (config-overridable) template positions. Highlight modes:
+  // 0 checker (grey off / black on), 1 invisible off, 2 faint 25%, 3 inverted
+  // box (white glyph on black plate) for the active icon.
   for (int i = 0; i < 8; i++) {
-    const P1Icon& ic = P1_ICONS[i];
-    const int per = (ic.w + 7) / 8;
-    const int iconW = ic.gw_x10 * SCALE / 10;
-    const int iconH = ic.gh_x10 * SCALE / 10;
-    const int cw = (iconW * 2 + ic.w) / (ic.w * 2);
-    const int chh = (iconH * 2 + ic.h) / (ic.h * 2);
-    const int ix = x0 + ic.col_x10 * SCALE / 10 - iconW / 2;
-    const int iy = y0 + ic.row_x10 * SCALE / 10 - iconH / 2;
+    const int w = m_bmpW[i];
+    const int h = m_bmpH[i];
+    const int per = (w + 7) / 8;
+    const int iconW = m_gw[i] * scale / 10;
+    const int iconH = m_gh[i] * scale / 10;
+    const int cw = (iconW * 2 + w) / (w * 2);
+    const int chh = (iconH * 2 + h) / (h * 2);
+    const int ix = x0 + m_col[i] * scale / 10 - iconW / 2;
+    const int iy = y0 + m_row[i] * scale / 10 - iconH / 2;
     const bool on = (gLcdIcons & (1u << i)) != 0;
-    for (int by = 0; by < ic.h; by++) {
-      const int yy = iy + by * iconH / ic.h;
-      for (int bx = 0; bx < ic.w; bx++) {
-        if (!(ic.bmp[by * per + bx / 8] & (0x80 >> (bx % 8)))) continue;
-        if (!on && ((bx + by) & 1)) continue;
-        renderer.fillRect(ix + bx * iconW / ic.w, yy, cw, chh, true);
+    if (m_highlight == 3 && on) {
+      renderer.fillRect(ix - 3, iy - 3, iconW + 6, iconH + 6, true);
+    }
+    for (int by = 0; by < h; by++) {
+      const int yy = iy + by * iconH / h;
+      for (int bx = 0; bx < w; bx++) {
+        if (!(m_bmp[i][by * per + bx / 8] & (0x80 >> (bx % 8)))) continue;
+        if (!on) {
+          if (m_highlight == 1) continue;
+          if (m_highlight == 0 && ((bx + by) & 1)) continue;
+          if (m_highlight == 2 && ((bx + by) & 3)) continue;
+        }
+        const bool white = (m_highlight == 3 && on);
+        renderer.fillRect(ix + bx * iconW / w, yy, cw, chh, !white);
       }
     }
   }
