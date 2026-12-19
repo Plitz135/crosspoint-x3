@@ -58,9 +58,21 @@ class TamagotchiP1Activity final : public Activity {
   unsigned long lastRenderMs = 0;
   unsigned long startedMs = 0;
 
+  // Long-press combos: OK 5s = reset to a fresh egg, Next 3s = time turbo.
+  unsigned long holdConfirmSince = 0;
+  unsigned long holdNextSince = 0;
+  bool comboFiredConfirm = false;  // swallow the button edge that ends the hold
+  bool comboFiredNext = false;
+  uint8_t speedRatio = 1;
+  std::string noticeMsg;
+  unsigned long noticeUntilMs = 0;
+
   bool loadRom();
   bool loadSave();
   void saveState();
+  void resetPet();
+  void toggleTurbo();
+  void setNotice(const std::string& msg);
   void renderPet();
   void pollButtons();
   static const char* romPath();

@@ -318,6 +318,54 @@ bool TamagotchiP1Activity::loadSave() {
   return true;
 }
 
+// ---- Combos: reset & time turbo --------------------------------------------
+
+// Fresh egg: registers via tamalib_reset(), then zero the emulated RAM and
+// every timer through state_t's pointer view; drop the save file so the next
+// visit boots clean too.
+void TamagotchiP1Activity::resetPet() {
+  state_t* st = cpu_get_state();
+  tamalib_reset();
+  if (st) {
+    memset(st->memory, 0, MEM_BUFFER_SIZE);
+    *st->tick_counter = 0;
+    *st->clk_timer_2hz_timestamp = 0;
+    *st->clk_timer_4hz_timestamp = 0;
+    *st->clk_timer_8hz_timestamp = 0;
+    *st->clk_timer_16hz_timestamp = 0;
+    *st->clk_timer_32hz_timestamp = 0;
+    *st->clk_timer_64hz_timestamp = 0;
+    *st->clk_timer_128hz_timestamp = 0;
+    *st->clk_timer_256hz_timestamp = 0;
+    *st->prog_timer_timestamp = 0;
+    *st->prog_timer_enabled = 0;
+    *st->prog_timer_data = 0;
+    *st->prog_timer_rld = 0;
+    *st->call_depth = 0;
+    *st->cpu_halted = 0;
+  }
+  Storage.remove(SAVE_PATH);
+  memset(gLcdRows, 0, sizeof(gLcdRows));
+  gLcdIcons = 0;
+  gScreenDirty = true;
+  lastSaveMs = millis();
+  setNotice("New egg - good luck!");
+}
+
+// The original P1 has no clock - age runs on emulated real time. TamaLib's
+// speed_ratio scales the whole emulated world, so 4x = the pet lives (and
+// gets hungry) four times faster. Toggle, no auto-reset.
+void TamagotchiP1Activity::toggleTurbo() {
+  speedRatio = (speedRatio == 1) ? 4 : 1;
+  tamalib_set_speed(speedRatio);
+  setNotice(speedRatio > 1 ? "Time turbo 4x" : "Time normal");
+}
+
+void TamagotchiP1Activity::setNotice(const std::string& msg) {
+  noticeMsg = msg;
+  noticeUntilMs = millis() + 3000;
+}
+
 // ---- Activity lifecycle ----------------------------------------------------
 
 void TamagotchiP1Activity::onEnter() {
@@ -329,6 +377,12 @@ void TamagotchiP1Activity::onEnter() {
   gLcdIcons = 0;
   gScreenDirty = false;
   pressedButton = -1;
+  holdConfirmSince = 0;
+  holdNextSince = 0;
+  comboFiredConfirm = false;
+  comboFiredNext = false;
+  noticeMsg.clear();
+  noticeUntilMs = 0;
   if (loadRom()) {
     tamalib_register_hal(&gTamaHal);
     // Do NOT branch on the return value: cpu_init()/hw_init() always return
@@ -372,6 +426,34 @@ void TamagotchiP1Activity::loop() {
     return;
   }
 
+  // Long-press combos (sampled while held; the release edge is swallowed in
+  // pollButtons so the combo never double-fires as a pet button press):
+  //   OK 5s = reset to fresh egg, Next 3s = toggle 4x time turbo.
+  if (mappedInput.isPressed(MappedInputManager::Button::Confirm)) {
+    if (holdConfirmSince == 0) holdConfirmSince = millis();
+    if (!comboFiredConfirm && millis() - holdConfirmSince >= 5000) {
+      comboFiredConfirm = true;
+      resetPet();
+    }
+  } else {
+    holdConfirmSince = 0;
+  }
+  if (mappedInput.isPressed(MappedInputManager::Button::NavNext)) {
+    if (holdNextSince == 0) holdNextSince = millis();
+    if (!comboFiredNext && millis() - holdNextSince >= 3000) {
+      comboFiredNext = true;
+      toggleTurbo();
+    }
+  } else {
+    holdNextSince = 0;
+  }
+
+  if (noticeUntilMs && millis() >= noticeUntilMs) {
+    noticeUntilMs = 0;
+    noticeMsg.clear();
+    requestUpdate();
+  }
+
   // Time-sliced emulation: every step paces itself to its real-time deadline
   // through the HAL sleep_until; behind schedule the steps run without
   // waiting and catch up. 8 ms slices keep input/render responsive.
@@ -406,9 +488,19 @@ void TamagotchiP1Activity::pollButtons() {
   if (mappedInput.wasReleased(MappedInputManager::Button::NavPrevious)) {
     btn = BTN_LEFT;
   } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    btn = BTN_MIDDLE;
+    // Swallow the release that ends a fired reset combo - it must not also
+    // reach the pet as a middle-button press.
+    if (comboFiredConfirm) {
+      comboFiredConfirm = false;
+    } else {
+      btn = BTN_MIDDLE;
+    }
   } else if (mappedInput.wasReleased(MappedInputManager::Button::NavNext)) {
-    btn = BTN_RIGHT;
+    if (comboFiredNext) {
+      comboFiredNext = false;
+    } else {
+      btn = BTN_RIGHT;
+    }
   }
   if (btn >= 0) {
     if (pressedButton >= 0) {
@@ -466,6 +558,18 @@ void TamagotchiP1Activity::render(RenderLock&&) {
   renderer.fillRect(SIDE_MARGIN_X, metrics.topPadding + 32, W - 2 * SIDE_MARGIN_X, 2, true);
 
   const int hintY = H - metrics.topPadding - metrics.buttonHintsHeight - 22;
+
+  // Transient combo feedback under the title bar.
+  if (!noticeMsg.empty() && millis() < noticeUntilMs) {
+    renderer.drawCenteredText(SMALL_FONT_ID, metrics.topPadding + 44, noticeMsg.c_str(), true);
+  }
+  // Turbo marker in the top-right corner while active.
+  if (status == ST_RUNNING && speedRatio > 1) {
+    char marker[8];
+    snprintf(marker, sizeof(marker), "%ux", speedRatio);
+    renderer.drawText(SMALL_FONT_ID, W - SIDE_MARGIN_X - renderer.getTextWidth(SMALL_FONT_ID, marker),
+                      metrics.topPadding + 6, marker, true);
+  }
 
   if (status == ST_RUNNING) {
     renderPet();
