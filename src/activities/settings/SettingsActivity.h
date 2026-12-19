@@ -31,6 +31,8 @@ enum class SettingAction {
   DownloadFonts,
   TextSettings,
   Plugins,
+  Tamagotchi,
+  AppsHub,
   KeyboardLayouts,
   UiFont,
   HomeButton,

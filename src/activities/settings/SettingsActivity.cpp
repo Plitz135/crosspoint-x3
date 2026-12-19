@@ -35,6 +35,8 @@
 #include "StatusBarSettingsActivity.h"
 #include "TextSettingsActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
+#include "activities/games/TamagotchiActivity.h"
+#include "activities/apps/AppsHubActivity.h"
 #include "activities/util/IntervalSelectionActivity.h"
 #include "components/UITheme.h"
 #include "components/UIThemeTokens.h"
@@ -190,6 +192,8 @@ void SettingsActivity::rebuildSettings() {
   // Clock configuration only exists where the RTC probe found hardware.
   if (halClock.isAvailable()) {
     addAction(SettingsSection::General, StrId::STR_CLOCK, SettingAction::ClockSettings);
+  addAction(SettingsSection::General, StrId::STR_TAMAGOTCHI, SettingAction::Tamagotchi);
+  addAction(SettingsSection::General, StrId::STR_TOOLS_AND_GAMES, SettingAction::AppsHub);
   }
   addAction(SettingsSection::Reader, StrId::STR_CUSTOMISE_STATUS_BAR, SettingAction::CustomiseStatusBar);
   addAction(SettingsSection::Reader, StrId::STR_CLEAR_READING_CACHE, SettingAction::ClearCache);
@@ -412,6 +416,20 @@ void SettingsActivity::toggleSelectedSetting() {
           startActivityForResult(std::move(activity), resultHandler);
         } else {
           LOG_ERR("SETTINGS", "OOM: ClockSettingsActivity");
+        }
+        break;
+      case SettingAction::Tamagotchi:
+        if (auto activity = makeUniqueNoThrow<TamagotchiActivity>(renderer, mappedInput)) {
+          startActivityForResult(std::move(activity), resultHandler);
+        } else {
+          LOG_ERR("SETTINGS", "OOM: TamagotchiActivity");
+        }
+        break;
+      case SettingAction::AppsHub:
+        if (auto activity = makeUniqueNoThrow<AppsHubActivity>(renderer, mappedInput)) {
+          startActivityForResult(std::move(activity), resultHandler);
+        } else {
+          LOG_ERR("SETTINGS", "OOM: AppsHubActivity");
         }
         break;
       case SettingAction::KOReaderSync:
