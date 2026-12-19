@@ -18,7 +18,16 @@
 class Activity;    // forward declaration
 class RenderLock;  // forward declaration
 
-enum class HomeMenuItem { NONE, FILE_BROWSER, LIBRARY, PLUGINS, OPDS_BROWSER, FILE_TRANSFER, SETTINGS_MENU };
+enum class HomeMenuItem {
+  NONE,
+  FILE_BROWSER,
+  LIBRARY,
+  PLUGINS,
+  OPDS_BROWSER,
+  FILE_TRANSFER,
+  SETTINGS_MENU,
+  APPS  // Tools & Games hub (AppsHubActivity)
+};
 
 /**
  * ActivityManager
@@ -93,6 +102,9 @@ class ActivityManager {
   void goToLibrary();
   void goToBrowser();
   void goToPlugins();
+
+  // Launches the Tools & Games hub (AppsHubActivity).
+  void goToApps();
   void goToReader(std::string path, bool allowFastInitialRefresh = false);
   void goToSleep(bool fromTimeout = false);
   void goToBoot();

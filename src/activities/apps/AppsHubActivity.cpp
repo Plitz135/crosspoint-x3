@@ -12,7 +12,7 @@
 #include "activities/games/SnakeActivity.h"
 #include "activities/games/TamagotchiActivity.h"
 #include "activities/games/TetrisActivity.h"
-#include "activities/games/VoronoiActivity.h"
+#include "activities/tools/CountdownActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -52,12 +52,16 @@ void AppsHubActivity::buildCategories() {
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<SnakeActivity>(r, m); }},
       {"Tetris", "Block stacking",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<TetrisActivity>(r, m); }},
-      {"Voronoi", "Generate Voronoi patterns",
-       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<VoronoiActivity>(r, m); }},
   };
-  // Phase 3b/3c will add: Tools (Countdown, Wake-on-LAN, Weather), Recon,
-  // Offense, Defense. Categories stay empty until then.
+  Category tools{"Tools", {}};
+  tools.entries = {
+      {"Countdown", "Big countdown timer",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<CountdownActivity>(r, m); }},
+      // Wake-on-LAN und Wetter folgen (Phase 3c).
+  };
+  // Phase 3b/3c wird Recon/Offense/Defense sowie Wake-on-LAN/Wetter ergänzen.
   categories.push_back(std::move(games));
+  categories.push_back(std::move(tools));
 }
 
 int AppsHubActivity::visibleRows() const {
