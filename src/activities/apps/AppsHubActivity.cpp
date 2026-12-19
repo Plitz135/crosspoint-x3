@@ -41,6 +41,8 @@
 #include "activities/security/WifiScannerActivity.h"
 #include "activities/security/WifiTestActivity.h"
 #include "activities/tools/CountdownActivity.h"
+#include "activities/tools/WakeOnLanActivity.h"
+#include "activities/tools/WeatherActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/RadioManager.h"
@@ -117,7 +119,10 @@ void AppsHubActivity::buildCategories() {
   tools.entries = {
       {"Countdown", "Big countdown timer",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<CountdownActivity>(r, m); }},
-      // Wake-on-LAN und Wetter folgen (Phase 3c) - ebenfalls in Tools.
+      {"Wake-on-LAN", "Send magic wake-up packets",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<WakeOnLanActivity>(r, m); }},
+      {"Weather", "Current conditions via Open-Meteo",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<WeatherActivity>(r, m); }},
   };
 
   // --- Tools > Recon (passive) ---
