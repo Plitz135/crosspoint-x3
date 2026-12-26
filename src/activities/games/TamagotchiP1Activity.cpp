@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <GfxRenderer.h>
+#include <HalClock.h>
 #include <HalStorage.h>
 #include <cstring>
 
@@ -24,6 +25,14 @@ constexpr char ROM_PATH[] = "/.crosspoint/tamagotchi-p1.bin";
 constexpr char LAYOUT_PATH[] = "/.crosspoint/tamagotchi-p1-layout.json";
 constexpr char ICONS_PATH[] = "/.crosspoint/tamagotchi-p1-icons.bin";
 constexpr char SAVE_PATH[] = "/.crosspoint/tamagotchi-p1.sav";
+// RTC sidecar next to the save: wall-clock seconds at the last save, so a
+// reopen can replay the offline gap into the emulated clock (item: user
+// request 2026-12-26 - the pet's world should follow system time).
+constexpr char CLOCK_PATH[] = "/.crosspoint/tamagotchi-p1-clock.json";
+constexpr uint32_t TAMA_TICKS_PER_SEC = 32768;   // emulated clock rate
+constexpr time_t CATCHUP_CAP_SEC = 2 * 3600;     // max offline gap replayed
+constexpr int WARP_MAX_STEPS_PER_SLICE = 200000;
+
 constexpr uint32_t SAVE_MAGIC = 0x54315331u;  // 'T1S1'
 constexpr int LCD_W = 32;
 constexpr int LCD_H = 16;
@@ -42,7 +51,12 @@ bool gScreenDirty = false;
 
 timestamp_t tamaGetTimestamp() { return static_cast<timestamp_t>(micros()); }
 
+// Catch-up mode: the HAL pacing sleeps collapse to no-ops so tamalib_step()
+// runs flat out and burns through accumulated offline ticks quickly.
+bool gTamaWarp = false;
+
 void tamaSleepUntil(timestamp_t ts) {
+  if (gTamaWarp) return;
   // Wrap-safe signed comparison; the emulated clock (32.768 kHz) is far
   // slower than the C3 executes instructions, so short busy-waits are exact.
   while (static_cast<int32_t>(micros() - ts) < 0) {
@@ -241,6 +255,31 @@ bool TamagotchiP1Activity::loadRom() {
 
 // ---- Save / load -----------------------------------------------------------
 
+// ---- RTC sidecar for offline catch-up ---------------------------------------
+
+static time_t readSidecarSec() {
+  if (!Storage.exists(CLOCK_PATH)) return 0;
+  auto file = Storage.open(CLOCK_PATH, O_READ);
+  if (!file) return 0;
+  char buf[32];
+  const int got = file.read(buf, sizeof(buf) - 1);
+  file.close();
+  if (got <= 0) return 0;
+  buf[got] = '\0';
+  return static_cast<time_t>(atoll(buf));
+}
+
+static void writeSidecarSec(time_t t) {
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(t));
+  Storage.mkdir("/.crosspoint");
+  auto file = Storage.open(CLOCK_PATH, O_WRITE | O_CREAT | O_TRUNC);
+  if (file) {
+    file.print(buf);
+    file.close();
+  }
+}
+
 void TamagotchiP1Activity::saveState() {
   if (!emulationReady) return;
   state_t* st = cpu_get_state();
@@ -279,7 +318,11 @@ void TamagotchiP1Activity::saveState() {
     file.write(reinterpret_cast<const uint8_t*>(&s), sizeof(s));
     file.close();
   }
+  // Wall-clock stamp for the next reopen's offline catch-up.
+  time_t nowSec = 0;
+  if (halClock.utcNow(nowSec)) writeSidecarSec(nowSec);
 }
+
 
 bool TamagotchiP1Activity::loadSave() {
   if (!Storage.exists(SAVE_PATH)) return false;
@@ -320,6 +363,18 @@ bool TamagotchiP1Activity::loadSave() {
   // Re-drive the LCD/icon buffers from the restored display memory.
   cpu_refresh_hw();
   gScreenDirty = true;
+  // Offline gap since the last save: replay it into the emulated clock so
+  // the pet's world follows system time while the app was closed.
+  catchupTicks = 0;
+  catchupTotalTicks = 0;
+  const time_t savedSec = readSidecarSec();
+  time_t nowSec = 0;
+  if (savedSec > 0 && halClock.utcNow(nowSec)) {
+    time_t delta = nowSec - savedSec;
+    if (delta < 0) delta = 0;
+    if (delta > CATCHUP_CAP_SEC) delta = CATCHUP_CAP_SEC;
+    if (delta > 0) catchupTicks = catchupTotalTicks = static_cast<uint64_t>(delta) * TAMA_TICKS_PER_SEC;
+  }
   return true;
 }
 
@@ -571,6 +626,35 @@ void TamagotchiP1Activity::loop() {
     requestUpdate();
   }
 
+  // Offline catch-up: burn accumulated ticks warp-fast in short slices so
+  // input/render stay responsive; typical gaps finish within seconds.
+  if (catchupTicks > 0 && emulationReady) {
+    state_t* st = cpu_get_state();
+    const u32_t before = st ? *st->tick_counter : 0;
+    gTamaWarp = true;
+    const unsigned long warpStart = millis();
+    int steps = 0;
+    while (steps < WARP_MAX_STEPS_PER_SLICE && millis() - warpStart < SLICE_MS) {
+      tamalib_step();
+      steps++;
+    }
+    gTamaWarp = false;
+    if (st) {
+      uint64_t consumed = static_cast<uint64_t>(*st->tick_counter - before);
+      if (consumed > catchupTicks) consumed = catchupTicks;
+      catchupTicks -= consumed;
+    } else {
+      catchupTicks = 0;
+    }
+    if (catchupTicks == 0 && catchupTotalTicks > 0) {
+      const unsigned long mins = static_cast<unsigned long>(catchupTotalTicks / TAMA_TICKS_PER_SEC / 60);
+      setNotice(std::string(mins >= 1 ? std::to_string(mins) + " min" : "<1 min") + " offline time caught up");
+      catchupTotalTicks = 0;
+    }
+    requestUpdate();
+    return;
+  }
+
   // Time-sliced emulation: every step paces itself to its real-time deadline
   // through the HAL sleep_until; behind schedule the steps run without
   // waiting and catch up. 8 ms slices keep input/render responsive.
@@ -691,8 +775,16 @@ void TamagotchiP1Activity::render(RenderLock&&) {
   const int W = renderer.getScreenWidth();
   const int H = renderer.getScreenHeight();
 
-  renderer.drawCenteredText(UI_12_FONT_ID, metrics.topPadding + 6, "Tamagotchi P1", true, EpdFontFamily::BOLD);
-  renderer.fillRect(SIDE_MARGIN_X, metrics.topPadding + 32, W - 2 * SIDE_MARGIN_X, 2, true);
+  // Logo plate: bold wordmark over a rules-and-dots underline, mirroring the
+  // cartridge-logo feel of the original device (user request 2026-12-26).
+  const char* titleText = "Tamagotchi";
+  const int titleW = renderer.getTextWidth(NOTOSANS_18_FONT_ID, titleText, EpdFontFamily::BOLD);
+  const int titleX = (W - titleW) / 2;
+  renderer.drawText(NOTOSANS_18_FONT_ID, titleX, metrics.topPadding + 4, titleText, true, EpdFontFamily::BOLD);
+  const int ruleY = metrics.topPadding + 30;
+  renderer.fillRect(titleX - 10, ruleY, titleW + 20, 2, true);
+  renderer.fillRect(titleX - 18, ruleY - 1, 4, 4, true);
+  renderer.fillRect(titleX + titleW + 14, ruleY - 1, 4, 4, true);
 
   const int hintY = H - metrics.topPadding - metrics.buttonHintsHeight - 22;
 
@@ -710,8 +802,10 @@ void TamagotchiP1Activity::render(RenderLock&&) {
 
   if (status == ST_RUNNING) {
     renderPet();
-    renderer.drawCenteredText(SMALL_FONT_ID, hintY,
-                              "Prev/OK/Next: pet buttons - Back: save+exit", true);
+    // Control legend (user request 2026-12-26): who does what, down here.
+    renderer.drawCenteredText(SMALL_FONT_ID, hintY - 40, "Left keys: previous point - Right keys: next point", true);
+    renderer.drawCenteredText(SMALL_FONT_ID, hintY - 20, "OK: confirm - Back: save+exit", true);
+    renderer.drawCenteredText(SMALL_FONT_ID, hintY, "Hold OK 5s: reset - Hold Right 3s: time turbo", true);
   } else {
     // Hint screen: the emulator is complete, the ROM (Bandai copyright) is
     // the user's part.

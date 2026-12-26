@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "activities/Activity.h"
 #include "util/ButtonNavigator.h"
@@ -48,6 +49,26 @@ class WeatherActivity final : public Activity {
   double humidity = 0;
   double windKmh = 0;
   int wmoCode = -1;
+
+  // Plugin-style card data (mirrors the weather sleep-screen plugin's
+  // vertical layout): next hourly slots, three daily rows, sun times and
+  // today's max rain probability. Cached alongside the current conditions.
+  struct HourSlot {
+    char clock[6];  // "HH:MM"
+    double temp;
+    int code;
+  };
+  struct DaySlot {
+    char weekday[4];  // "Sun".."Sat"
+    double hi;
+    double lo;
+    int code;
+  };
+  std::vector<HourSlot> hours;
+  std::vector<DaySlot> days;
+  char sunriseClock[6] = "";
+  char sunsetClock[6] = "";
+  int precipMaxPct = -1;
 
   std::string statusMsg;
   unsigned long statusUntilMs = 0;

@@ -123,12 +123,17 @@ void AppsHubActivity::buildCategories() {
   tools.entries = {
       {"Countdown", "Big countdown timer",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<CountdownActivity>(r, m); }},
-      {"Wake-on-LAN", "Send magic wake-up packets",
-       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<WakeOnLanActivity>(r, m); }},
       {"Weather", "Current conditions via Open-Meteo",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<WeatherActivity>(r, m); }},
       {"Z-Library", "Search, favorites & EPUB downloads",
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<ZLibraryActivity>(r, m); }},
+  };
+
+  // --- Tools > LAN Tools (local-network utilities) ---
+  AppEntry lanTools{"LAN Tools", "Local network utilities", nullptr, {}, false};
+  lanTools.subEntries = {
+      {"Wake-on-LAN", "Send magic wake-up packets",
+       [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<WakeOnLanActivity>(r, m); }},
   };
 
   // --- Tools > Recon (passive) ---
@@ -218,6 +223,7 @@ void AppsHubActivity::buildCategories() {
        [](GfxRenderer& r, MappedInputManager& m) { return std::make_unique<SdEncryptionActivity>(r, m); }},
   };
 
+  tools.entries.push_back(lanTools);
   tools.entries.push_back(recon);
   tools.entries.push_back(offense);
   tools.entries.push_back(defense);

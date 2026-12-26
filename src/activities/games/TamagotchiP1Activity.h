@@ -50,6 +50,12 @@ class TamagotchiP1Activity final : public Activity {
   uint8_t lcdIcons = 0;
   bool screenDirty = false;
 
+  // Offline-time catch-up: emulated ticks still to burn when the app reopens
+  // after a gap, derived from the RTC sidecar written on every save. The
+  // emulator replays them warp-fast so the pet ages/hungers like real time.
+  uint64_t catchupTicks = 0;
+  uint64_t catchupTotalTicks = 0;
+
   // Button press simulation (momentary, like the real device)
   int pressedButton = -1;          // BTN_LEFT/MIDDLE/RIGHT index, -1 = none
   unsigned long releaseAtMs = 0;
