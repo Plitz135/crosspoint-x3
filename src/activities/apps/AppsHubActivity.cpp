@@ -232,9 +232,12 @@ const std::vector<AppsHubActivity::AppEntry>* AppsHubActivity::currentEntries() 
 }
 
 const std::vector<AppsHubActivity::AppEntry>* AppsHubActivity::currentSubEntries() const {
-  const auto* entries = currentEntries();
-  if (level != SUBENTRIES || !entries || selEntry < 0 || selEntry >= (int)entries->size()) return nullptr;
-  return &(*entries)[selEntry].subEntries;
+  // Read the category directly: currentEntries() is gated on level == ENTRIES
+  // and returns nullptr here, which would leave every sub-entry list empty.
+  if (level != SUBENTRIES || selCategory < 0 || selCategory >= (int)categories.size()) return nullptr;
+  const auto& entries = categories[selCategory].entries;
+  if (selEntry < 0 || selEntry >= (int)entries.size()) return nullptr;
+  return &entries[selEntry].subEntries;
 }
 
 int AppsHubActivity::currentTotal() const {
