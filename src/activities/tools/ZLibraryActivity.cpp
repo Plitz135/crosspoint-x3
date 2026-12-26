@@ -758,9 +758,12 @@ bool ZLibraryActivity::downloadBook(const Book& book) {
   downloadDest = std::string(BOOK_DIR) + "/" + safeFilePart(book.title) + ".epub";
   // Rebuildable SD-font caches can hold tens of KB the TLS session needs for
   // a multi-MB file (CatalogActivity pattern); refuse to start below the floor.
+  httpSession.reset();
   if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseSdFontCaches();
   if (ESP.getFreeHeap() < HttpDownloader::MIN_TLS_FREE_HEAP ||
       ESP.getMaxAllocHeap() < HttpDownloader::MIN_TLS_MAX_ALLOC) {
+    LOG_INF("ZLIB", "download low mem: free=%u max=%u", static_cast<unsigned>(ESP.getFreeHeap()),
+            static_cast<unsigned>(ESP.getMaxAllocHeap()));
     setStatus("Low memory - retry shortly", true);
     return false;
   }
@@ -898,6 +901,9 @@ bool ZLibraryActivity::runTask() {
         return false;
       }
       if (!fetchDownloadLink(books[pendingBookIndex])) return false;
+      // The API session's SSL context + record buffers (~30-50KB) would make
+      // the download preflight fail with "Low memory" - free it first.
+      httpSession.reset();
       beginWork(TASK_DOWNLOAD);
       return true;
     }
@@ -971,7 +977,12 @@ void ZLibraryActivity::loop() {
   if (workQueued) {
     workQueued = false;
     if (phase != PHASE_WORK && phase != PHASE_DOWNLOAD) return;  // stale
+    // Font caches are rebuildable and can hold tens of KB the TLS session
+    // needs; release them before the heap preflight.
+    if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseSdFontCaches();
     if (!tlsRoom()) {
+      LOG_INF("ZLIB", "task low mem: free=%u max=%u", static_cast<unsigned>(ESP.getFreeHeap()),
+              static_cast<unsigned>(ESP.getMaxAllocHeap()));
       phase = PHASE_MAIN;
       setStatus("Low memory - retry shortly", true);
       requestUpdate();

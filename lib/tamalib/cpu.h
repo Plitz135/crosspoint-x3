@@ -209,6 +209,7 @@ void cpu_add_bp(breakpoint_t **list, u13_t addr);
 void cpu_free_bp(breakpoint_t **list);
 
 void cpu_set_speed(u8_t speed);
+void cpu_set_warp(bool_t en);
 
 state_t * cpu_get_state(void);
 

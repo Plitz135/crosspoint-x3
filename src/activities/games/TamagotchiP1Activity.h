@@ -53,12 +53,18 @@ class TamagotchiP1Activity final : public Activity {
   // Offline-time catch-up: emulated ticks still to burn when the app reopens
   // after a gap, derived from the RTC sidecar written on every save. The
   // emulator replays them warp-fast so the pet ages/hungers like real time.
+  // Catch-up runs only within a short wall-clock budget per visit (the rest
+  // stays as debt in the sidecar and resumes next time), so the app stays
+  // responsive and buttons keep working.
   uint64_t catchupTicks = 0;
   uint64_t catchupTotalTicks = 0;
+  unsigned long catchupStartMs = 0;
+  unsigned long lastCatchupProgressMs = 0;
 
-  // Button press simulation (momentary, like the real device)
+  // Button press simulation (momentary, like the real device). Releases are
+  // timed in emulated ticks so presses also register while warping.
   int pressedButton = -1;          // BTN_LEFT/MIDDLE/RIGHT index, -1 = none
-  unsigned long releaseAtMs = 0;
+  uint32_t releaseAtTick = 0;
 
   unsigned long lastSaveMs = 0;
   unsigned long lastRenderMs = 0;
@@ -97,6 +103,7 @@ class TamagotchiP1Activity final : public Activity {
   void setNotice(const std::string& msg);
   void renderPet();
   void pollButtons();
+  void releaseButtonIfDue();
   static const char* romPath();
   static const char* savePath();
 };

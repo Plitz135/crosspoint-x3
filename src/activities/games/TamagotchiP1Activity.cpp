@@ -32,6 +32,8 @@ constexpr char CLOCK_PATH[] = "/.crosspoint/tamagotchi-p1-clock.json";
 constexpr uint32_t TAMA_TICKS_PER_SEC = 32768;   // emulated clock rate
 constexpr time_t CATCHUP_CAP_SEC = 2 * 3600;     // max offline gap replayed
 constexpr int WARP_MAX_STEPS_PER_SLICE = 200000;
+constexpr unsigned long CATCHUP_BUDGET_MS = 3000;  // max warp work per app visit
+constexpr uint32_t BUTTON_HOLD_TICKS = (TAMA_TICKS_PER_SEC * 180u) / 1000u;
 
 constexpr uint32_t SAVE_MAGIC = 0x54315331u;  // 'T1S1'
 constexpr int LCD_W = 32;
@@ -41,7 +43,6 @@ constexpr unsigned long SLICE_MS = 8;   // emulation time slice per loop pass
 constexpr int MAX_STEPS_PER_SLICE = 1200;
 constexpr unsigned long RENDER_INTERVAL_MS = 500;  // e-ink: ~2 fps max
 constexpr unsigned long SAVE_INTERVAL_MS = 30000;
-constexpr unsigned long BUTTON_HOLD_MS = 180;      // momentary press length
 
 // ---- TamaLib HAL: the LCD buffers the emulated machine writes into --------
 
@@ -51,12 +52,7 @@ bool gScreenDirty = false;
 
 timestamp_t tamaGetTimestamp() { return static_cast<timestamp_t>(micros()); }
 
-// Catch-up mode: the HAL pacing sleeps collapse to no-ops so tamalib_step()
-// runs flat out and burns through accumulated offline ticks quickly.
-bool gTamaWarp = false;
-
 void tamaSleepUntil(timestamp_t ts) {
-  if (gTamaWarp) return;
   // Wrap-safe signed comparison; the emulated clock (32.768 kHz) is far
   // slower than the C3 executes instructions, so short busy-waits are exact.
   while (static_cast<int32_t>(micros() - ts) < 0) {
@@ -318,9 +314,16 @@ void TamagotchiP1Activity::saveState() {
     file.write(reinterpret_cast<const uint8_t*>(&s), sizeof(s));
     file.close();
   }
-  // Wall-clock stamp for the next reopen's offline catch-up.
+  // Wall-clock stamp for the next reopen's offline catch-up. If a catch-up
+  // debt is still pending (visit budget ran out), subtract it so the next
+  // open replays debt + the gap since now.
   time_t nowSec = 0;
-  if (halClock.utcNow(nowSec)) writeSidecarSec(nowSec);
+  if (halClock.utcNow(nowSec)) {
+    const int64_t debtSec =
+        static_cast<int64_t>((catchupTicks + TAMA_TICKS_PER_SEC - 1) / TAMA_TICKS_PER_SEC);
+    const int64_t stamp = static_cast<int64_t>(nowSec) - debtSec;
+    writeSidecarSec(static_cast<time_t>(stamp > 0 ? stamp : 0));
+  }
 }
 
 
@@ -518,6 +521,10 @@ void TamagotchiP1Activity::resetPet() {
   memset(gLcdRows, 0, sizeof(gLcdRows));
   gLcdIcons = 0;
   gScreenDirty = true;
+  pressedButton = -1;
+  catchupTicks = 0;
+  catchupTotalTicks = 0;
+  catchupStartMs = 0;
   lastSaveMs = millis();
   setNotice("New egg - good luck!");
 }
@@ -547,12 +554,17 @@ void TamagotchiP1Activity::onEnter() {
   gLcdIcons = 0;
   gScreenDirty = false;
   pressedButton = -1;
+  releaseAtTick = 0;
   holdConfirmSince = 0;
   holdNextSince = 0;
   comboFiredConfirm = false;
   comboFiredNext = false;
   noticeMsg.clear();
   noticeUntilMs = 0;
+  catchupTicks = 0;
+  catchupTotalTicks = 0;
+  catchupStartMs = 0;
+  lastCatchupProgressMs = 0;
   loadLayout();
   if (loadRom()) {
     tamalib_register_hal(&gTamaHal);
@@ -563,6 +575,10 @@ void TamagotchiP1Activity::onEnter() {
     emulationReady = true;
     status = ST_RUNNING;
     loadSave();  // no save -> the ROM boots fresh (egg stage)
+    if (catchupTicks > 0) {
+      catchupStartMs = millis();
+      lastCatchupProgressMs = millis();
+    }
   }
   startedMs = millis();
   lastSaveMs = millis();
@@ -586,6 +602,20 @@ void TamagotchiP1Activity::onExit() {
 
 void TamagotchiP1Activity::prepareForSleep() { saveState(); }
 
+void TamagotchiP1Activity::releaseButtonIfDue() {
+  if (pressedButton < 0) return;
+  state_t* st = cpu_get_state();
+  if (!st) {
+    pressedButton = -1;
+    return;
+  }
+  const uint32_t nowTick = *st->tick_counter;
+  if (static_cast<int32_t>(nowTick - releaseAtTick) >= 0) {
+    tamalib_set_button(static_cast<button_t>(pressedButton), BTN_STATE_RELEASED);
+    pressedButton = -1;
+  }
+}
+
 void TamagotchiP1Activity::loop() {
   if (status != ST_RUNNING) {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) finish();
@@ -595,6 +625,59 @@ void TamagotchiP1Activity::loop() {
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     saveState();
     finish();
+    return;
+  }
+
+  // Offline catch-up: replay pending emulated ticks warp-fast in short
+  // slices. Bounded by a wall-clock budget per visit; buttons are polled and
+  // injected in emulated time so they work even while warping.
+  const bool warping = catchupTicks > 0 && emulationReady &&
+                       (millis() - catchupStartMs) < CATCHUP_BUDGET_MS;
+  if (warping) {
+    state_t* st = cpu_get_state();
+    holdConfirmSince = 0;
+    holdNextSince = 0;
+    const u32_t before = st ? *st->tick_counter : 0;
+    tamalib_set_warp(true);
+    const unsigned long sliceStart = millis();
+    int steps = 0;
+    while (steps < WARP_MAX_STEPS_PER_SLICE && millis() - sliceStart < SLICE_MS) {
+      tamalib_step();
+      steps++;
+      if ((steps & 31) == 0) releaseButtonIfDue();
+    }
+    tamalib_set_warp(false);
+    cpu_sync_ref_timestamp();
+    releaseButtonIfDue();
+    pollButtons();
+
+    if (st) {
+      uint64_t consumed = static_cast<uint64_t>(*st->tick_counter - before);
+      if (consumed > catchupTicks) consumed = catchupTicks;
+      catchupTicks -= consumed;
+    } else {
+      catchupTicks = 0;
+    }
+
+    const bool budgetOver = (millis() - catchupStartMs) >= CATCHUP_BUDGET_MS;
+    if (catchupTicks == 0) {
+      if (catchupTotalTicks > 0) {
+        const unsigned long mins =
+            static_cast<unsigned long>(catchupTotalTicks / TAMA_TICKS_PER_SEC / 60);
+        setNotice(std::string(mins >= 1 ? std::to_string(mins) + " min" : "<1 min") +
+                  " offline time caught up");
+        catchupTotalTicks = 0;
+      }
+      requestUpdate();
+    } else if (budgetOver) {
+      const unsigned long mins =
+          static_cast<unsigned long>(catchupTicks / TAMA_TICKS_PER_SEC / 60);
+      setNotice(std::to_string(mins >= 1 ? mins : 1) + " min clock left - resumes next open");
+      requestUpdate();
+    } else if (millis() - lastCatchupProgressMs >= 1000) {
+      lastCatchupProgressMs = millis();
+      requestUpdate();
+    }
     return;
   }
 
@@ -626,35 +709,6 @@ void TamagotchiP1Activity::loop() {
     requestUpdate();
   }
 
-  // Offline catch-up: burn accumulated ticks warp-fast in short slices so
-  // input/render stay responsive; typical gaps finish within seconds.
-  if (catchupTicks > 0 && emulationReady) {
-    state_t* st = cpu_get_state();
-    const u32_t before = st ? *st->tick_counter : 0;
-    gTamaWarp = true;
-    const unsigned long warpStart = millis();
-    int steps = 0;
-    while (steps < WARP_MAX_STEPS_PER_SLICE && millis() - warpStart < SLICE_MS) {
-      tamalib_step();
-      steps++;
-    }
-    gTamaWarp = false;
-    if (st) {
-      uint64_t consumed = static_cast<uint64_t>(*st->tick_counter - before);
-      if (consumed > catchupTicks) consumed = catchupTicks;
-      catchupTicks -= consumed;
-    } else {
-      catchupTicks = 0;
-    }
-    if (catchupTicks == 0 && catchupTotalTicks > 0) {
-      const unsigned long mins = static_cast<unsigned long>(catchupTotalTicks / TAMA_TICKS_PER_SEC / 60);
-      setNotice(std::string(mins >= 1 ? std::to_string(mins) + " min" : "<1 min") + " offline time caught up");
-      catchupTotalTicks = 0;
-    }
-    requestUpdate();
-    return;
-  }
-
   // Time-sliced emulation: every step paces itself to its real-time deadline
   // through the HAL sleep_until; behind schedule the steps run without
   // waiting and catch up. 8 ms slices keep input/render responsive.
@@ -665,11 +719,8 @@ void TamagotchiP1Activity::loop() {
     steps++;
   }
 
-  // Momentary buttons: release the pending press after BUTTON_HOLD_MS.
-  if (pressedButton >= 0 && millis() >= releaseAtMs) {
-    hw_set_button(static_cast<button_t>(pressedButton), BTN_STATE_RELEASED);
-    pressedButton = -1;
-  }
+  // Momentary buttons: release the pending press after its tick deadline.
+  releaseButtonIfDue();
   pollButtons();
 
   if (gScreenDirty && millis() - lastRenderMs > RENDER_INTERVAL_MS) {
@@ -709,7 +760,8 @@ void TamagotchiP1Activity::pollButtons() {
     }
     hw_set_button(static_cast<button_t>(btn), BTN_STATE_PRESSED);
     pressedButton = btn;
-    releaseAtMs = millis() + BUTTON_HOLD_MS;
+    state_t* st = cpu_get_state();
+    releaseAtTick = (st ? *st->tick_counter : 0) + BUTTON_HOLD_TICKS;
   }
 }
 
@@ -788,8 +840,18 @@ void TamagotchiP1Activity::render(RenderLock&&) {
 
   const int hintY = H - metrics.topPadding - metrics.buttonHintsHeight - 22;
 
-  // Transient combo feedback under the title bar.
-  if (!noticeMsg.empty() && millis() < noticeUntilMs) {
+  // Catch-up progress or transient combo feedback under the title bar.
+  const bool showCatchup = catchupTicks > 0 && emulationReady &&
+                           (millis() - catchupStartMs) < CATCHUP_BUDGET_MS &&
+                           catchupTotalTicks > 0;
+  if (showCatchup) {
+    unsigned pct = static_cast<unsigned>(
+        (catchupTotalTicks - catchupTicks) * 100ull / catchupTotalTicks);
+    if (pct > 99) pct = 99;
+    char msg[40];
+    snprintf(msg, sizeof(msg), "Catching up clock: %u%%", pct);
+    renderer.drawCenteredText(SMALL_FONT_ID, metrics.topPadding + 44, msg, true);
+  } else if (!noticeMsg.empty() && millis() < noticeUntilMs) {
     renderer.drawCenteredText(SMALL_FONT_ID, metrics.topPadding + 44, noticeMsg.c_str(), true);
   }
   // Turbo marker in the top-right corner while active.
@@ -803,8 +865,8 @@ void TamagotchiP1Activity::render(RenderLock&&) {
   if (status == ST_RUNNING) {
     renderPet();
     // Control legend (user request 2026-12-26): who does what, down here.
-    renderer.drawCenteredText(SMALL_FONT_ID, hintY - 40, "Left keys: previous point - Right keys: next point", true);
-    renderer.drawCenteredText(SMALL_FONT_ID, hintY - 20, "OK: confirm - Back: save+exit", true);
+    renderer.drawCenteredText(SMALL_FONT_ID, hintY - 40, "Left keys: previous item - Right keys: next item", true);
+    renderer.drawCenteredText(SMALL_FONT_ID, hintY - 20, "OK: select/confirm - Back: save+exit", true);
     renderer.drawCenteredText(SMALL_FONT_ID, hintY, "Hold OK 5s: reset - Hold Right 3s: time turbo", true);
   } else {
     // Hint screen: the emulator is complete, the ROM (Bandai copyright) is

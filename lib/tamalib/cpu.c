@@ -205,6 +205,9 @@ static u32_t tick_counter = 0;
 static u32_t ts_freq;
 static u8_t speed_ratio = 1;
 static timestamp_t ref_ts;
+static bool_t warp_mode = 0;
+
+void cpu_set_warp(bool_t en) { warp_mode = en; }
 
 static bool_t cpu_halted = 0;
 static u32_t cpu_frequency = OSC1_FREQUENCY; // in hz
@@ -1979,6 +1982,11 @@ static timestamp_t wait_for_cycles(timestamp_t since, u8_t cycles) {
 		scaled_cycle_accumulator -= ticks_pending * cpu_frequency;
 	}
 
+	if (warp_mode) {
+		/* Fast-forward (offline catch-up): no wall-clock pacing, no HAL calls. */
+		return since;
+	}
+
 	if (speed_ratio == 0) {
 		/* Emulation will be as fast as possible */
 		return g_hal->get_timestamp();
@@ -2268,8 +2276,10 @@ int cpu_step(void)
 
 		next_pc = (pc + 1) & 0x1FFF;
 
-		/* Display the operation along with the current state of the processor */
-		print_state(i, op, pc);
+		if (!warp_mode) {
+			/* Display the operation along with the current state of the processor */
+			print_state(i, op, pc);
+		}
 
 		/* Match the speed of the real processor
 		* NOTE: For better accuracy, the final wait should happen here, however

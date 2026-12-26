@@ -27,6 +27,7 @@
 #define tamalib_set_button(btn, state)			hw_set_button(btn, state)
 
 #define tamalib_set_speed(speed)			cpu_set_speed(speed)
+#define tamalib_set_warp(en)			cpu_set_warp(en)
 
 #define tamalib_get_state()				cpu_get_state()
 #define tamalib_refresh_hw()				cpu_refresh_hw()
